@@ -1,0 +1,90 @@
+/// AI からの質問への答えと、その受け渡し。
+namespace devdeck
+
+priv fn told(d: Deck, q: Question) -> str {
+    match d.answer(q) { .Ok(t) => t, .Err(why) => "ERR $why" }
+}
+
+test "answers from the current state without webhook contents or SQL" {
+    let d = busy_deck()
+    let status = told(d, .Status)
+    assert status.contains("proc0: 終了（コード 2）") && status.contains("proc1: 停止") && status.contains("失敗 1") && status.contains("Webhook: 保存 1 件")
+    assert told(d, .Logs { process: "proc0", lines: 10, contains: "" }) == "あ\n"
+    assert told(d, .Logs { process: "nope", lines: 10, contains: "" }).contains("ERR nope")
+    assert told(d, .FailedTests).contains("## x TestA") && told(d, .FailedTests).contains("bad")
+    let events = told(d, .Events { count: 10 })
+    assert events.contains("00:00:08  proc0: 終了 2") && events.contains("POST /pay\n")
+    for q in [Question.Status, .Logs { process: "proc0", lines: 1000, contains: "" }, .FailedTests, .Events { count: 200 }] {
+        let text = told(d, q)
+        for secret in ["top-secret", "x=1", "select"] { assert !text.contains(secret) }
+    }
+}
+
+test "keeps the newest matching lines within the limits" {
+    let d = sample_deck(1)
+    for i in 0u64..3000 { heard(mut d, 1, "line $i ${if i % 2 == 0 { "even" } else { "odd" }}\n") }
+    assert told(d, .Logs { process: "proc0", lines: 2, contains: "odd" }) == "line 2997 odd\nline 2999 odd\n"
+    let many = told(d, .Logs { process: "proc0", lines: 100_000, contains: "" })
+    assert std.text.lines(many).len() == ANSWER_LINES
+    assert told(d, .Logs { process: "proc0", lines: 5, contains: "none" }).contains("ありません")
+    // 質問は画面にも記録にも残らない。
+    let n = d.history.end()
+    let _ = d.apply(2, .Ask(Inquiry { ticket: 7, q: .Status }))
+    assert d.history.end() == n && d.app.asks.len() == 1 && d.app.asks[0] is .Tell(a) && a.ticket == 7 && a.text is .Ok(_)
+}
+
+test "asks through a private socket and cleans it up" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys } {
+        in_temp("peek") { dir =>
+            // 前に落ちた devdeck が残したソケット。
+            private_dir("$dir/.devdeck")?
+            std.os.close_quiet(std.os.unix_listen(socket_path(dir), 1)?)
+            assert std.sys.Fs.exists(socket_path(dir))?
+            let wake = terminal.WakeChannel.open()
+            defer terminal.WakeChannel.close(move wake)
+            let ui = wake.waker()
+            let stop = std.sync.Channel.new<u8>(0)
+            defer std.sync.Channel.release(move stop)
+            let answers = std.sync.Channel.new<Answer>(4)
+            defer std.sync.Channel.release(move answers)
+            let inbox = std.sync.Channel.new<Msg>(0)
+            defer std.sync.Channel.release(move inbox)
+            let gone = ask_deck(dir, .Status)
+            scope {
+                let server = fork { peek_server(dir, stop, answers, inbox, ui) }
+                // 画面の代わり。
+                let screen = fork {
+                    let d = busy_deck()
+                    while inbox.recv_timeout(20_000_000_000) is .Ok(m) {
+                        if m is .Ask(i) { let _ = answers.send(Answer { ticket: i.ticket, text: d.answer(i.q) }) }
+                    }
+                }
+                let first = ask_deck(dir, .Status)
+                // 窓口が開くまで、少しずつ待って聞き直す。
+                for _ in 0..200 {
+                    if first.ok { break }
+                    let _ = stop.recv_timeout(20_000_000)
+                    first = ask_deck(dir, .Status)
+                }
+                let mode = try { std.sys.Fs.stat(socket_path(dir))?.mode & 0o777 } catch { std.sys.IoError { .. } => 0 }
+                let second = ask_deck(dir, .Logs { process: "zzz", lines: 1, contains: "" })
+                std.sync.Channel.close(stop)
+                server.join_ok()
+                std.sync.Channel.close(inbox)
+                screen.join_ok()
+                assert !gone.ok && first.ok && first.text.contains("proc0")
+                assert !second.ok && second.text.contains("zzz")
+                assert mode == 0o600
+            }
+            assert !std.sys.Fs.exists(socket_path(dir))?
+        }?
+    }
+}
+
+test "the tools are well formed and [mcp] takes no options" {
+    let _ = deck_tools()?
+    let one = "[[process]]\nname = \"a\"\ncommand = \"b\"\n"
+    assert !parse_config(one, "/x")?.mcp && parse_config("$one[mcp]\n", "/x")?.mcp
+    let refused = try { let _ = parse_config("$one[mcp]\nwrite = true\n", "/x")?; false } catch { ConfigError { .. } => true }
+    assert refused
+}

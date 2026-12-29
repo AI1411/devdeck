@@ -1,0 +1,139 @@
+/// 動いている devdeck に、別のプロセスから聞くための窓口。
+///
+/// `.devdeck/devdeck.sock` に本人だけが使えるソケットを作る。1回の接続で、質問を1行受け取り、答えを返して閉じる。
+namespace devdeck
+
+priv const ASK_MAX: u64 = 64 * 1024
+priv const ASK_NS: u64 = 5_000_000_000
+priv const NAP: std.time.Duration = std.time.Duration { ns: 5_000_000 }
+
+/// 画面の側へ頼むこと。`ticket` は答えを待つ側が照らし合わせる番号。
+@derive(std.Json)
+pub struct Inquiry { pub ticket: u64, pub q: Question }
+
+pub struct Answer { pub ticket: u64, pub text: Result<str, str> }
+
+/// 接続の向こうへ返す形。
+@derive(std.Json)
+pub struct Reply { pub ok: bool, pub text: str }
+
+pub fn socket_path(base_dir: str) -> str { std.path.join(base_dir, ".devdeck/devdeck.sock") }
+
+/// 前に落ちた devdeck が残したものなら消す。ほかの devdeck が使っていれば false。
+priv fn clear_stale(path: str) -> bool needs { std.os.Libc, std.sys.Fs } {
+    try {
+        std.os.close_quiet(std.os.unix_connect_nonblocking(path)?)
+        false
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ECONNREFUSED { let _ = remove_quiet(path) }
+            code == std.os.ECONNREFUSED || code == std.os.ENOENT
+        }
+    }
+}
+
+/// 自分の利用者番号。自分とつないだ組の相手は自分なので、それを調べる。
+priv fn own_uid() -> u32 needs { std.os.Libc } fails { std.os.Errno } {
+    let (a, b) = std.os.unix_pair()?
+    defer std.os.close_quiet(move a)
+    defer std.os.close_quiet(move b)
+    std.os.unix_peer(a)?.uid()
+}
+
+/// 改行までを読む。
+priv fn read_line(fd: std.os.Fd, stop: std.sync.Channel<u8>) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
+    let until = std.sys.Clock.now() + ASK_NS
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Clock.now() < until && !stop.is_closed() && buf.len() <= ASK_MAX {
+        match read_ready(fd, mut buf) {
+            .Some(0) => return .None,
+            .Some(_) => {
+                let raw = buf.view_of()
+                for i in 0..raw.len() { if raw[i] == '\n' { return .Some(std.text.from_utf8_lossy(raw[0..i])) } }
+            }
+            .None => std.sys.Clock.sleep(NAP),
+        }
+    }
+    .None
+}
+
+priv fn answer_one(fd: std.os.Fd, ticket: u64, stop: std.sync.Channel<u8>, answers: std.sync.Channel<Answer>, out: std.sync.Channel<Msg>, waker: terminal.Waker) needs {
+    std.sys.Net, std.sys.Clock, terminal.TermWakeSys
+} {
+    let line = read_line(fd, stop) ?? return
+    let q = std.json.decode<Question>(line) catch { std.json.Bad { .. } => return }
+    tell(out, waker, .Ask(Inquiry { ticket, q }))
+    let until = std.sys.Clock.now() + ASK_NS
+    while std.sys.Clock.now() < until && !stop.is_closed() {
+        if answers.recv_timeout(100_000_000) is .Ok(a) {
+            // 前の質問への遅れた答えは捨てる。
+            if a.ticket != ticket { continue }
+            let reply = match a.text { .Ok(text) => Reply { ok: true, text: text.clone() }, .Err(why) => Reply { ok: false, text: why.clone() } }
+            let data = std.bytes.Bytes.new()
+            data.push_str(std.json.encode(reply))
+            let _ = send_until(fd, data, std.sys.Clock.now() + ASK_NS)
+            return
+        }
+    }
+}
+
+/// 窓口を開く。`stop` が閉じられたら、ソケットを消して終わる。
+pub fn peek_server(
+    base_dir: str,
+    stop: std.sync.Channel<u8>,
+    answers: std.sync.Channel<Answer>,
+    out: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+) needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Clock, terminal.TermWakeSys } {
+    let path = socket_path(base_dir)
+    try {
+        let me = own_uid()?
+        private_dir(std.path.join(base_dir, ".devdeck"))?
+        if !clear_stale(path) {
+            tell(out, waker, .Notice { proc: 0, text: "MCP の窓口は、同じフォルダで動いている別の devdeck が使っています" })
+            return
+        }
+        let l = std.os.unix_listen_with_mode(path, 8, 0o600)?
+        defer { let _ = remove_quiet(path) }
+        defer std.os.close_quiet(move l)
+        std.sys.Net.set_nonblocking(l, true)?
+        let ticket: u64 = 0
+        while !stop.is_closed() {
+            let fd = std.os.unix_accept(l) catch { std.os.Errno { .. } => { let _ = stop.recv_timeout(50_000_000); continue } }
+            defer std.os.close_quiet(move fd)
+            // ファイルの権限に加えて、相手の利用者も確かめる。
+            let same = try { std.os.unix_peer(fd)?.uid() == me } catch { std.os.Errno { .. } => false }
+            if !same { continue }
+            std.sys.Net.set_nonblocking(fd, true)?
+            ticket += 1
+            answer_one(fd, ticket, stop, answers, out, waker)
+        }
+    } catch {
+        std.os.Errno { code } => tell(out, waker, .Notice { proc: 0, text: "MCP の窓口を開けません: ${io_text(.Other { code })}" }),
+        std.sys.IoError { kind, .. } => tell(out, waker, .Notice { proc: 0, text: "MCP の窓口を開けません: ${io_text(kind)}" }),
+    }
+}
+
+/// 動いている devdeck に聞く。
+pub fn ask_deck(base_dir: str, q: Question) -> Reply needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
+    let gone = Reply { ok: false, text: "devdeck が動いていません。設定のあるフォルダで devdeck を起動し、設定に [mcp] があることを確かめてください" }
+    try {
+        let fd = std.os.unix_connect(socket_path(base_dir))?
+        defer std.os.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        let data = std.bytes.Bytes.new()
+        data.push_str(std.json.encode(q))
+        data.push_byte('\n')
+        let until = std.sys.Clock.now() + ASK_NS * 2
+        if !send_until(fd, data, until) { return gone }
+        let got = std.bytes.Bytes.new()
+        while std.sys.Clock.now() < until {
+            match read_ready(fd, mut got) {
+                .Some(0) => break,
+                .Some(_) => {}
+                .None => std.sys.Clock.sleep(NAP),
+            }
+        }
+        std.json.decode_bytes<Reply>(got.view_of()) catch { std.json.Bad { .. } => Reply { ok: false, text: "devdeck から答えが返りません" } }
+    } catch { std.os.Errno { .. } | std.sys.IoError { .. } => gone }
+}

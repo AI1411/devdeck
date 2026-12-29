@@ -35,6 +35,11 @@ priv fn slim(a: App, move m: Msg) -> Msg {
 
 pub fn Deck.apply(mut d: Deck, now: u64, move msg: Msg) -> tui.Action {
     d.app.now = now
+    if msg is .Ask(i) {
+        d.app.asks.push(.Tell(Answer { ticket: i.ticket, text: d.answer(i.q) }))
+        // 答えは、描く前に渡す。
+        return .Redraw
+    }
     if !recordable(msg) {
         // 画面を動かすだけのもの。見えている側に当てる。
         if !(msg is .AllStopped) && d.past is .Some(_) {
@@ -52,6 +57,11 @@ pub fn Deck.apply(mut d: Deck, now: u64, move msg: Msg) -> tui.Action {
     let act = d.app.apply(move msg)
     d.history.push(now, slim(d.app, move kept))
     act
+}
+
+/// 記録の時刻を、この地域の時刻にする。
+pub fn Deck.clock_text(d: Deck, at: u64) -> str {
+    std.time.format_civil(std.time.utc(std.time.Timestamp { ns: at.to_i64() + d.offset_ns }), "%H:%M:%S")
 }
 
 pub fn Deck.toggle_past(mut d: Deck) {

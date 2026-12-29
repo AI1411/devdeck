@@ -28,6 +28,8 @@ pub enum Msg {
     Test(TestMsg),
     Hook(HookMsg),
     Db(DbMsg),
+    /// 外からの質問。答えは `Ask.Tell` で返す。
+    Ask(Inquiry),
     /// すべてのプロセスが終わり、このタスクも終わる。
     AllStopped,
     /// 一覧の行がクリックされた。

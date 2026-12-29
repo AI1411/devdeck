@@ -43,6 +43,8 @@
 | `dbview.blood` | DB のタブの描画と操作 |
 | `app.blood` | 画面の状態、タブ、描画、キー操作 |
 | `history.blood` / `deck.blood` | 届いた `Msg` の記録と過去の画面 / 今の画面と巻き戻しの切り替え |
+| `answer.blood` | 外からの質問への答え。状態を読むだけ |
+| `peek.blood` / `mcpserver.blood` | 質問を受けるソケット / `devdeck mcp` |
 | `wire.blood` / `reportfile.blood` | 記録とバイト列の変換 / レポートの書き出し |
 | `player.blood` / `player_data.blood` | レポートの再生 / それを wasm にしたもの（`scripts/build-player.sh` が作る） |
 | `main.blood` | 引数の解釈と全体の組み立て |
@@ -376,6 +378,8 @@ R27 と同じ、起動の順番を決める関数を、仮の時計で進める�
 **AI からログとテスト結果を読めるようにする**　先行要件　R15、R24
 
 標準入出力の MCP は `pkg/mcp` を使う。`devdeck mcp` は、動いている devdeck が `.devdeck/` に作る、本人だけが使えるソケットに聞きに行く。答えを作る関数は `App` を読むだけで `needs` を持たず、何かを変える権限がないことを型で示す。
+
+質問は `Msg` として画面の側に届き、答えはチャネルで返す。ソケットは 0600 で作り、接続してきた相手の利用者も確かめる。Webhook は、メソッドとパスだけを出来事として伝える（`?` から後ろは省く）。前に落ちた devdeck のソケットは、つながらないことを確かめてから消す。
 
 [受け入れテストの条件](requirements.md#r30)
 
