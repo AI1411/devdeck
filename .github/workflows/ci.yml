@@ -53,7 +53,7 @@ jobs:
           brew tap-new --no-git devdeck/ci
           tap=$(brew --repository devdeck/ci)
           sed -e "s|https://github.com/AI1411/devdeck.git|file://$GITHUB_WORKSPACE|" \
-              -e "s|revision: \"[0-9a-f]*\"|revision: \"$(git rev-parse HEAD)\"|" \
+              -e "s|revision: \"[0-9a-f]*\"|using: :git, revision: \"$(git rev-parse HEAD)\"|" \
               packaging/devdeck.rb > "$tap/Formula/devdeck.rb"
           brew install --build-from-source devdeck/ci/devdeck
           brew test devdeck/ci/devdeck
