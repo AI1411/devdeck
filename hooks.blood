@@ -18,6 +18,7 @@ pub struct HookSpec {
 }
 
 /// 一覧の1行。
+@derive(std.Json)
 pub struct HookItem {
     pub id: str,
     /// 受け取った時刻。表示用。
@@ -29,12 +30,14 @@ pub struct HookItem {
     pub sent: Option<HookSent> = .None,
 }
 
+@derive(std.Json)
 pub enum HookSent {
     Sending,
     Done { status: u64, ms: u64 },
     Failed(str),
 }
 
+@derive(std.Json)
 pub enum HookMsg {
     Loaded(Vec<HookItem>),
     Listening,
@@ -90,7 +93,8 @@ pub fn save_hook(dir: str, r: HookRecord, keep: u64 = HOOK_KEEP) needs { std.sys
     for i in 0..ids.len().saturating_sub(keep) { let _ = remove_quiet("$dir/${ids[i]}.http") }
 }
 
-priv fn write_part(path: str, data: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// 本人だけが読めるファイルを新しく作る。
+pub fn write_part(path: str, data: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
     defer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.write_all(fd, data.view_of())?

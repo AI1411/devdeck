@@ -4,6 +4,7 @@
 set -eu
 
 bin=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+here=$(cd "$(dirname "$0")" && pwd)
 dir=$(mktemp -d)
 session="devdeck-smoke-$$"
 trap 'tmux kill-session -t "$session" 2>/dev/null || true; rm -rf "$dir"' EXIT
@@ -126,8 +127,15 @@ expect "◀ 巻き戻し"
 tmux send-keys -t "$session" Escape
 expect "3/5 稼働中"
 
+# 障害レポート。
+tmux send-keys -t "$session" 2 W
+expect "書き出しました"
+report=$(ls "$dir"/.devdeck/reports/*.html)
+! grep -q smoke-secret "$report" || fail "伏せるヘッダーがレポートに残っている"
+node "$here/check-report.mjs" "$report" "巻き戻し" "smoke-output"
+
 # stubborn は SIGTERM を無視するので、強制終了まで進む。
 tmux send-keys -t "$session" q
 expect "EXIT=0"
 [ "$(left)" = 0 ] || fail "終了した後に子プロセスが残っている"
-echo "ok: 起動順、画面の表示、停止、再起動、検索、監視、Go のテスト、Webhook、巻き戻し、後始末"
+echo "ok: 起動順、画面の表示、停止、再起動、検索、監視、Go のテスト、Webhook、巻き戻し、レポート、後始末"

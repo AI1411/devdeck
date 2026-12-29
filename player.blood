@@ -1,0 +1,122 @@
+/// 障害レポートの再生。ブラウザでは、これを wasm にしたものが動く。
+///
+/// 画面を作るのは devdeck と同じ `App.draw` で、ここは結果を JSON に直すだけ。
+namespace devdeck
+
+pub struct Player {
+    pub deck: Deck,
+    pub head: ReportHead,
+}
+
+/// 同じ見た目が続く文字。`w` は桁数。
+@derive(std.Json)
+pub struct Run {
+    pub t: str,
+    pub w: u64,
+    /// `#rrggbb`、または色の番号。空なら既定の色。
+    pub f: str,
+    pub b: str,
+    /// `terminal.Attr` のビット。
+    pub a: u16,
+}
+
+@derive(std.Json)
+pub struct Mark { pub n: u64, pub at: str, pub text: str, pub bad: bool }
+
+@derive(std.Json)
+pub struct Shown { pub pos: u64, pub count: u64, pub rows: Vec<Vec<Run>> }
+
+@derive(std.Json)
+pub struct Opened { pub source: str, pub made: str, pub count: u64, pub marks: Vec<Mark> }
+
+pub fn Player.open(raw: [u8]) -> Player fails { std.Malformed } {
+    let (deck, head) = decode_report(raw)?
+    Player { deck, head }
+}
+
+priv fn Player.clock(p: Player, at: u64, fmt: str) -> str {
+    std.time.format_civil(std.time.utc(std.time.Timestamp { ns: at.to_i64() + p.head.offset_ns }), fmt)
+}
+
+/// 出来事の一覧。
+pub fn Player.opened(p: Player) -> Opened {
+    let marks: Vec<Mark> = []
+    let names = p.deck.app.names()
+    for n in 0..p.head.count {
+        if p.deck.history.at(n) is .Some(m) && event_of(m.msg, names) is .Some(e) {
+            marks.push(Mark { n: n + 1, at: p.clock(m.at, "%H:%M:%S"), text: e.text.clone(), bad: e.bad })
+        }
+    }
+    Opened { source: p.head.source.clone(), made: p.clock(p.head.now, "%Y-%m-%d %H:%M:%S"), count: p.head.count, marks }
+}
+
+pub fn Player.seek(mut p: Player, n: u64) {
+    let held = std.mem.take(mut p.deck.past)
+    if move held is .Some(r) {
+        r.go(p.deck.history, n)
+        p.deck.past = .Some(move r)
+    }
+}
+
+/// キーを1つ渡す。レポートには「今」がないので、戻るキーでも巻き戻しの表示のままにする。
+pub fn Player.key(mut p: Player, code: u32, mods: u8) {
+    let r = if p.deck.past is .Some(r) { r.clone() } else { return }
+    let cmds = std.sync.Channel.new<Cmd>(0)
+    defer std.sync.Channel.release(move cmds)
+    let text = if code >= 32 && code < 0xE000 && code != 127 && mods == 0 { std.text.from_scalar(code) } else { "" }
+    let _ = p.deck.on_event(p.head.now, .Key { code, mods, kind: terminal.KEY_PRESS }, std.bytes.of_str(text), cmds)
+    if p.deck.past is .None { p.deck.past = .Some(move r) }
+    p.deck.app.asks.clear()
+}
+
+pub fn Player.click(mut p: Player, col: u16, row: u16, cols: u16, rows: u16) {
+    let t = tui.TestApp.new<Msg>(cols, rows)
+    t.draw { mut v => p.deck.draw(p.head.now, mut v) }
+    if t.click(col, row) is .Some(ix) && t.rt.msg_at(ix) is .Some(m) { let _ = p.deck.apply(p.head.now, m) }
+}
+
+priv fn color_text(c: terminal.Color) -> str {
+    match c {
+        .Default => "",
+        .Ansi { idx } | .Palette { idx } => "$idx",
+        .Rgb { r, g, b } => {
+            let s = "#"
+            for x in [r, g, b] {
+                s.push(std.text.from_scalar(std.enc.hex_digit_lower((x >> 4).to_u64()).to_u32()))
+                s.push(std.text.from_scalar(std.enc.hex_digit_lower((x & 15).to_u64()).to_u32()))
+            }
+            s
+        }
+    }
+}
+
+pub fn Player.draw(mut p: Player, cols: u16, rows: u16) -> Shown {
+    let t = tui.TestApp.new<Msg>(cols, rows)
+    t.draw { mut v => p.deck.draw(p.head.now, mut v) }
+    let out: Vec<Vec<Run>> = []
+    for y in 0..rows.to_u64() {
+        let line: Vec<Run> = []
+        for x in 0..cols.to_u64() {
+            let w = terminal.cell_width(t.rt.grid, x, y).to_u64()
+            if w == 0 { continue }
+            let st = terminal.cell_style(t.rt.grid, x, y)
+            let text = terminal.cell_text(t.rt.grid, x, y)
+            let f = color_text(st.fg)
+            let b = color_text(st.bg)
+            let a = st.attr.bits
+            let n = line.len()
+            // 全角はブラウザの字幅が合うとは限らないので、1文字ずつ幅を決める。
+            if n > 0 && w == 1 && line[n - 1].w > 0 && !line[n - 1].is_wide() && line[n - 1].f == f && line[n - 1].b == b && line[n - 1].a == a {
+                line[n - 1].t.push(text)
+                line[n - 1].w += 1
+            } else {
+                line.push(Run { t: text, w, f, b, a })
+            }
+        }
+        out.push(line)
+    }
+    let pos = if p.deck.past is .Some(r) { r.pos } else { 0 }
+    Shown { pos, count: p.head.count, rows: out }
+}
+
+priv fn Run.is_wide(r: Run) -> bool { r.w == 2 && r.t.char_count() == 1 }

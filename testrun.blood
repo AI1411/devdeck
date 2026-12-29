@@ -10,6 +10,7 @@ pub enum TestCmd {
     Failed(Vec<TestTarget>),
 }
 
+@derive(std.Json)
 pub enum TestMsg {
     /// `targets` が空なら、パッケージ全体の実行。
     Begin { label: str, targets: Vec<TestTarget> },

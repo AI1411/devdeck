@@ -16,6 +16,7 @@ priv const SIGTERM: i32 = 15
 priv const SIGKILL: i32 = 9
 
 /// 画面側へのメッセージ。
+@derive(std.Json)
 pub enum Msg {
     Output { proc: u64, bytes: Vec<u8> },
     Changed { proc: u64, phase: Phase },

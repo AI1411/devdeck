@@ -313,7 +313,7 @@ pub fn TestTree.visible(t: TestTree) -> Vec<u64> {
 }
 
 /// 1回の `go test` の対象。
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct TestTarget {
     pub pkg: str,
     /// 実行するテスト。空ならパッケージ全体。

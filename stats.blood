@@ -7,7 +7,7 @@ priv const LSOF_EVERY: u64 = 3
 priv const STATS_TIMEOUT_NS: u64 = 5_000_000_000
 
 /// `ps` の1行。
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub struct PsRow {
     pub pid: u32,
     pub ppid: u32,
@@ -17,7 +17,7 @@ pub struct PsRow {
     pub rss_kb: u64,
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub struct PortRow {
     pub pid: u32,
     pub port: u16,

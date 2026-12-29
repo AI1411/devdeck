@@ -13,6 +13,8 @@ pub enum Ask {
     Replay(str),
     /// 巻き戻しの表示に入る、または今に戻る。
     Rewind,
+    /// 記録をレポートに書き出す。
+    Report,
 }
 
 pub struct App {
@@ -44,6 +46,8 @@ pub struct App {
     pub now: u64 = 0,
     /// 巻き戻した画面か。プロセスやアプリに働きかける操作は受け付けない。
     pub frozen: bool = false,
+    /// 書き出したレポートの中か。戻る先の「今」がない。
+    pub detached: bool = false,
     /// 上の行の右側に、いつもの表示の代わりに出す文字。
     pub banner: str = "",
     /// 直近の `ps` の結果。
@@ -301,6 +305,7 @@ pub fn App.run_act(mut a: App, act: Act, cmds: std.sync.Channel<Cmd>) {
         }
         .Help => { a.mode = .Help }
         .Rewind => a.asks.push(.Rewind),
+        .Report => a.asks.push(.Report),
         .Quit => {
             // 2回目は猶予を待たない。
             let _ = cmds.send(if a.quitting { Cmd.Kill } else { Cmd.Shutdown })
@@ -563,13 +568,14 @@ priv fn draw_bottom(mut a: App, mut v: tui.View<Msg>) {
     } else if !a.flash.is_empty() {
         v.text(" ${a.flash}", foreground: th.accent.foreground, height: .fixed(1), width: .Fill)
     } else if a.frozen {
-        tui.kit.key_hints(mut v, "hints", [
+        let hints: Vec<tui.kit.KeyHint> = [
             tui.kit.KeyHint { key: "←/→", label: "1秒ずつ" },
             tui.kit.KeyHint { key: "[/]", label: "前後の出来事" },
             tui.kit.KeyHint { key: "{/}", label: "最初/最後" },
             tui.kit.KeyHint { key: "?", label: "キー操作" },
-            tui.kit.KeyHint { key: "Esc", label: "今に戻る" },
-        ])
+        ]
+        if !a.detached { hints.push(tui.kit.KeyHint { key: "Esc", label: "今に戻る" }) }
+        tui.kit.key_hints(mut v, "hints", hints)
     } else if a.tab == Tab.Db {
         tui.kit.key_hints(mut v, "hints", [
             tui.kit.KeyHint { key: "j/k", label: "選ぶ" },

@@ -41,6 +41,8 @@
 | `dbview.blood` | DB のタブの描画と操作 |
 | `app.blood` | 画面の状態、タブ、描画、キー操作 |
 | `history.blood` / `deck.blood` | 届いた `Msg` の記録と過去の画面 / 今の画面と巻き戻しの切り替え |
+| `wire.blood` / `reportfile.blood` | 記録とバイト列の変換 / レポートの書き出し |
+| `player.blood` / `player_data.blood` | レポートの再生 / それを wasm にしたもの（`scripts/build-player.sh` が作る） |
 | `main.blood` | 引数の解釈と全体の組み立て |
 
 ## プロセスの状態
@@ -328,6 +330,8 @@ Host、Content-Length、Connection、Transfer-Encoding は送信時に作り直�
 **ブラウザで開ける障害レポートを書き出す**　先行要件　R24
 
 `Msg` の記録をバイト列に直し、画面のコードを `wasm32-unknown-unknown` でビルドした再生用のモジュールと一緒に HTML へ入れる。モジュールは圧縮して Blood のソースに持ち、CI で作り直したものと一致するかを確かめる。Homebrew での導入に wasm 用のリンカーを要らなくするため。HTML には外部への参照を置かず、Content-Security-Policy で通信を止める。
+
+古い記録を捨てた後のレポートは、残っている先頭の画面を `Msg` に直して始める。このとき、それより前のログの色と CPU の値は残らない。
 
 [受け入れテストの条件](requirements.md#r25)
 

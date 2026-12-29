@@ -8,7 +8,7 @@ priv const WATCH_NS: u64 = 200_000_000
 priv const RETRY_MAX_NS: u64 = 30_000_000_000
 
 /// 1つの接続。
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct DbRow {
     pub pid: u64,
     pub user: str = "",
@@ -25,6 +25,7 @@ pub struct DbRow {
     pub hidden: bool = false,
 }
 
+@derive(std.Json)
 pub enum DbMsg {
     Rows { rows: Vec<DbRow>, at_ns: u64 },
     /// つながらない。`retry_at` にもう一度試す。

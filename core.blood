@@ -42,7 +42,7 @@ pub enum Cmd {
     Kill,
 }
 
-@derive(Copy, Eq, Hash, Show)
+@derive(Copy, Eq, Hash, Show, std.Json)
 pub enum Phase {
     Stopped,
     /// 依存先の準備を待っている。

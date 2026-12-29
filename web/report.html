@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>devdeck 障害レポート</title>
+<style>
+:root { color-scheme: dark; --bg: #101216; --panel: #171a20; --line: #2b303a; --text: #d7dbe2; --quiet: #929aa8; --bad: #ff7b72; --accent: #7cc4ff; }
+* { box-sizing: border-box; }
+body { margin: 0; height: 100vh; height: 100dvh; display: flex; flex-direction: column; background: var(--bg); color: var(--text); font: 14px/1.5 system-ui, "Hiragino Sans", "Noto Sans JP", sans-serif; }
+header { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: baseline; padding: 10px 16px; border-bottom: 1px solid var(--line); }
+h1 { font-size: 15px; margin: 0; }
+header p { margin: 0; color: var(--quiet); }
+main { flex: 1; min-height: 0; display: flex; }
+#screen { flex: 1; min-width: 0; margin: 0; padding: 12px; overflow: hidden; font: 13px/1.35 ui-monospace, Menlo, Consolas, "Noto Sans Mono CJK JP", monospace; white-space: pre; outline: none; }
+#screen:focus-visible { box-shadow: inset 0 0 0 2px var(--accent); }
+#screen div { height: 1.35em; overflow: hidden; }
+#screen span.w { display: inline-block; width: 2ch; overflow: hidden; vertical-align: top; }
+aside { width: 270px; border-left: 1px solid var(--line); background: var(--panel); overflow: auto; }
+aside h2 { font-size: 13px; margin: 0; padding: 10px 12px 6px; color: var(--quiet); font-weight: 600; }
+ol { list-style: none; margin: 0; padding: 0 6px 10px; }
+ol button { display: flex; gap: 8px; width: 100%; text-align: left; border: 0; background: none; color: inherit; font: inherit; font-size: 13px; padding: 4px 6px; border-radius: 4px; cursor: pointer; }
+ol button:hover { background: #ffffff12; }
+ol button[aria-current=true] { background: #7cc4ff2b; }
+ol time { color: var(--quiet); font-variant-numeric: tabular-nums; flex: none; }
+ol span { overflow-wrap: anywhere; min-width: 0; }
+.bad { color: var(--bad); }
+footer { display: flex; gap: 12px; align-items: center; padding: 10px 16px; border-top: 1px solid var(--line); }
+#at { flex: 1; min-width: 0; accent-color: var(--accent); }
+#count { color: var(--quiet); font-variant-numeric: tabular-nums; white-space: nowrap; }
+footer button { background: var(--panel); color: inherit; border: 1px solid var(--line); border-radius: 5px; padding: 4px 10px; font: inherit; cursor: pointer; white-space: nowrap; }
+button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+@media (max-width: 760px) {
+  main { flex-direction: column; }
+  aside { width: auto; max-height: 32vh; border-left: 0; border-top: 1px solid var(--line); }
+}
+</style>
+</head>
+<body>
+<header>
+  <h1>devdeck 障害レポート</h1>
+  <p id="about">読み込んでいます…</p>
+</header>
+<main>
+  <pre id="screen" tabindex="0" role="img" aria-label="その時点の devdeck の画面"></pre>
+  <aside><h2>出来事</h2><ol id="marks"></ol></aside>
+</main>
+<footer>
+  <button id="prev" title="[">前の出来事</button>
+  <input id="at" type="range" min="0" max="0" value="0" aria-label="時刻">
+  <button id="next" title="]">次の出来事</button>
+  <span id="count"></span>
+</footer>
+<script type="application/octet-stream" id="player">@@PLAYER@@</script>
+<script type="application/octet-stream" id="record">@@RECORD@@</script>
+<script>
+"use strict";
+const el = (id) => document.getElementById(id);
+async function unpack(id) {
+  const raw = Uint8Array.from(atob(el(id).textContent.trim()), (c) => c.charCodeAt(0));
+  el(id).textContent = "";
+  const stream = new Blob([raw]).stream().pipeThrough(new DecompressionStream("gzip"));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+// 端末の16色。残りの240色は計算で出す。
+const BASE = ["#484f58", "#ff7b72", "#3fb950", "#d29922", "#58a6ff", "#bc8cff", "#39c5cf", "#b1bac4",
+  "#6e7681", "#ffa198", "#56d364", "#e3b341", "#79c0ff", "#d2a8ff", "#56d4dd", "#ffffff"];
+function color(c) {
+  if (c === "" || c[0] === "#") return c;
+  const n = Number(c);
+  if (n < 16) return BASE[n];
+  if (n >= 232) { const g = 8 + (n - 232) * 10; return "rgb(" + [g, g, g] + ")"; }
+  const step = (v) => (v ? 55 + v * 40 : 0), k = n - 16;
+  return "rgb(" + [step(Math.floor(k / 36)), step(Math.floor(k / 6) % 6), step(k % 6)] + ")";
+}
+// pkg/terminal のキーの番号。
+const KEYS = { ArrowLeft: 57350, ArrowRight: 57351, ArrowUp: 57352, ArrowDown: 57353, PageUp: 57354, PageDown: 57355,
+  Home: 57356, End: 57357, Enter: 13, Escape: 27, Backspace: 127, Delete: 57349 };
+
+async function main() {
+  const [code, record] = await Promise.all([unpack("player"), unpack("record")]);
+  const { instance } = await WebAssembly.instantiate(code, {});
+  const w = instance.exports;
+  if (w.__wasm_call_ctors) w.__wasm_call_ctors();
+  const at = w.blood_alloc(record.length, 16) >>> 0;
+  new Uint8Array(w.memory.buffer, at, record.length).set(record);
+  const deck = w.devdeck_open(at, record.length);
+  w.blood_free(at, record.length);
+  if (!deck) throw new Error("記録を読めません");
+  const answer = (size) => {
+    const n = size >>> 0, p = w.blood_alloc(n || 1, 16) >>> 0;
+    w.devdeck_copy(deck, p, n);
+    const text = new TextDecoder().decode(new Uint8Array(w.memory.buffer, p, n));
+    w.blood_free(p, n || 1);
+    return JSON.parse(text);
+  };
+
+  const about = answer(w.devdeck_about(deck));
+  el("about").textContent = about.source + "　" + about.made + " に書き出し　記録 " + about.count + " 件";
+  el("at").max = about.count;
+  const screen = el("screen");
+  let size = [100, 30], cell = [8, 18];
+  const measure = () => {
+    const probe = document.createElement("span");
+    probe.textContent = "M".repeat(100);
+    screen.replaceChildren(probe);
+    cell = [probe.getBoundingClientRect().width / 100, parseFloat(getComputedStyle(screen).lineHeight)];
+    size = [Math.max(40, Math.min(240, Math.floor((screen.clientWidth - 24) / cell[0]))),
+      Math.max(8, Math.min(100, Math.floor((screen.clientHeight - 24) / cell[1])))];
+  };
+  const marks = about.marks.map((m) => {
+    const b = document.createElement("button"), t = document.createElement("time"), s = document.createElement("span");
+    t.textContent = m.at;
+    s.textContent = m.text;
+    if (m.bad) s.className = "bad";
+    b.append(t, s);
+    b.onclick = () => { w.devdeck_seek(deck, m.n); draw(); };
+    const li = document.createElement("li");
+    li.append(b);
+    el("marks").append(li);
+    return b;
+  });
+  if (!marks.length) el("marks").textContent = "記録にありません";
+
+  let shown = -1;
+  function draw() {
+    const s = answer(w.devdeck_draw(deck, size[0], size[1]));
+    screen.replaceChildren(...s.rows.map((row) => {
+      const line = document.createElement("div");
+      for (const r of row) {
+        const e = document.createElement("span");
+        e.textContent = r.t;
+        let f = color(r.f), b = color(r.b);
+        if (r.a & 32) { [f, b] = [b || "var(--bg)", f || "var(--text)"]; }
+        if (f) e.style.color = f;
+        if (b) e.style.background = b;
+        if (r.a & 1) e.style.fontWeight = "bold";
+        if (r.a & 2) e.style.opacity = "0.65";
+        if (r.a & 8) e.style.textDecoration = "underline";
+        if (r.w === 2 && [...r.t].length === 1) e.className = "w";
+        line.append(e);
+      }
+      return line;
+    }));
+    el("at").value = s.pos;
+    el("count").textContent = s.pos + " / " + s.count;
+    let near = -1;
+    about.marks.forEach((m, i) => { if (m.n <= s.pos) near = i; });
+    marks.forEach((b, i) => b.setAttribute("aria-current", i === near));
+    if (near >= 0 && near !== shown) marks[near].scrollIntoView({ block: "nearest" });
+    shown = near;
+  }
+  const key = (c, mods) => { w.devdeck_key(deck, c, mods); draw(); };
+  document.addEventListener("keydown", (e) => {
+    if (e.metaKey || e.altKey || e.isComposing) return;
+    // ボタンとつまみの上では、ブラウザの動きを優先する。
+    if (e.target.closest("button, input") && ["Enter", " ", "Tab", "Home", "End", "PageUp", "PageDown"].includes(e.key)) return;
+    if (e.key === "Tab" || (e.ctrlKey && e.key !== "p")) return;
+    const c = KEYS[e.key] || (e.key.length <= 2 && [...e.key].length === 1 ? e.key.codePointAt(0) : 0);
+    if (!c) return;
+    e.preventDefault();
+    key(c, e.ctrlKey ? 4 : 0);
+  });
+  screen.addEventListener("click", (e) => {
+    const box = screen.getBoundingClientRect();
+    const x = Math.floor((e.clientX - box.left - 12) / cell[0]), y = Math.floor((e.clientY - box.top - 12) / cell[1]);
+    if (x < 0 || y < 0 || x >= size[0] || y >= size[1]) return;
+    w.devdeck_click(deck, x, y, size[0], size[1]);
+    draw();
+  });
+  el("at").oninput = (e) => { w.devdeck_seek(deck, Number(e.target.value)); draw(); };
+  el("prev").onclick = () => key(91, 0);
+  el("next").onclick = () => key(93, 0);
+  addEventListener("resize", () => { measure(); draw(); });
+  measure();
+  draw();
+}
+main().catch((e) => { el("about").textContent = "表示できません: " + e.message; });
+</script>
+</body>
+</html>

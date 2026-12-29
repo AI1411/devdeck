@@ -1,0 +1,114 @@
+namespace devdeck
+
+priv fn shown(mut p: Player) -> str {
+    let out = ""
+    for row in p.draw(100, 24).rows {
+        for r in row { out.push(r.t) }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn hook_msg(id: str) -> Msg {
+    let raw_head = std.bytes.of_str("POST /pay?x=1 HTTP/1.1\r\nHost: a\r\nAuthorization: Bearer top-secret\r\nContent-Type: application/json\r\n\r\n")
+    .Hook(.Arrived {
+        item: HookItem { id: id.clone(), at: "12-29 09:00:00", method: "POST", target: "/pay?x=1", size: 9 },
+        record: HookRecord { id: id.clone(), raw_head, body: std.bytes.of_str("{\"a\":\"\n\"}") },
+    })
+}
+
+priv fn busy_deck() -> Deck {
+    let d = sample_deck(2)
+    d.app.hooks.port = 4000
+    d.app.tests = TestsView.new("/go")
+    d.app.db = DbView { env: "DB", label: "local" }
+    d.history = History.new(d.app)
+    let _ = d.apply(1_000_000_000, .Changed { proc: 0, phase: .Running { pid: 10 } })
+    let _ = d.apply(2_000_000_000, .Output { proc: 0, bytes: [0x1b, '[', '3', '1', 'm', 0xe3, 0x81] })
+    let _ = d.apply(3_000_000_000, .Output { proc: 0, bytes: [0x82, '\n'] })
+    let _ = d.apply(4_000_000_000, hook_msg("1-a"))
+    let _ = d.apply(4_500_000_000, .Test(.Begin { label: "all", targets: [] }))
+    let _ = d.apply(5_000_000_000, .Test(.Events([
+        GoEvent { action: "start", pkg: "x" }, GoEvent { action: "run", pkg: "x", name: "TestA" },
+        GoEvent { action: "output", pkg: "x", name: "TestA", output: "bad\n" },
+        GoEvent { action: "fail", pkg: "x", name: "TestA", elapsed: 0.5 }, GoEvent { action: "fail", pkg: "x" },
+    ])))
+    let _ = d.apply(6_000_000_000, .Test(.End { finished: true, trouble: "" }))
+    let _ = d.apply(7_000_000_000, .Db(.Rows { rows: [DbRow { pid: 7, state: "active", query: "select 'x'", query_ms: 1200 }], at_ns: 7_000_000_000 }))
+    let _ = d.apply(8_000_000_000, .Changed { proc: 0, phase: .Exited { code: 2 } })
+    d
+}
+
+test "a report shows the same screens as the deck it came from" {
+    let d = busy_deck()
+    let raw = d.encode(9_000_000_000)
+    let p = Player.open(raw.view_of())?
+    assert p.head.count == d.history.end()
+    for tab in TABS {
+        for n in 0..d.history.end() + 1 {
+            d.past = .Some(Rewind.at(d.history, d.app, n))
+            let _ = d.apply(9_000_000_000, .Go(tab))
+            let t = tui.TestApp.new<Msg>(100, 24)
+            t.draw { mut v => d.draw(9_000_000_000, mut v) }
+            p.deck.past = .Some(Rewind.at(p.deck.history, p.deck.app, n))
+            let _ = p.deck.apply(9_000_000_000, .Go(tab))
+            let got = std.text.lines(shown(mut p))
+            // 最後の行はキーの案内で、レポートには「今に戻る」がない。
+            for y in 0u64..23 { assert got[y].trim_end() == t.row(y) }
+        }
+    }
+}
+
+test "a report opens at the failure and lists the events" {
+    let raw = busy_deck().encode(9_000_000_000)
+    let p = Player.open(raw.view_of())?
+    let first = shown(mut p)
+    assert first.contains("proc0: 終了 2")
+    let o = p.opened()
+    let bad: u64 = 0
+    for m in o.marks { if m.bad { bad += 1 } }
+    assert o.marks.len() == 4 && bad == 2
+    assert o.marks[0].at == "00:00:01" && o.marks[0].n == 1
+    // 今がないので、戻るキーでも閉じない。
+    p.key(terminal.KEY_ESCAPE, 0)
+    assert shown(mut p).contains("巻き戻し")
+    p.key('[', 0)
+    assert shown(mut p).contains("テスト失敗: TestA")
+}
+
+test "secret headers are not written to a report" {
+    let raw = busy_deck().encode(9_000_000_000)
+    let text = std.text.from_utf8_lossy(raw.view_of())
+    assert !text.contains("top-secret")
+    assert text.contains("[redacted]")
+    let head = parse_hook_head(redact_head(std.bytes.of_str("GET / HTTP/1.1\r\nCookie: a=b\r\nX-A: 1\r\n\r\n")))?
+    assert head.headers.len() == 2
+}
+
+test "the starting screen survives dropped records" {
+    let d = busy_deck()
+    d.history.limit = 1
+    let _ = d.apply(9_000_000_000, .Output { proc: 0, bytes: std.bytes.of_str("last\n") })
+    assert d.history.dropped > 0
+    let raw = d.encode(9_500_000_000)
+    let p = Player.open(raw.view_of())?
+    p.seek(0)
+    let procs = shown(mut p)
+    assert procs.contains("終了 2") && procs.contains("あ") && !procs.contains("last")
+    let _ = p.deck.apply(0, .Go(.Tests))
+    let tests = shown(mut p)
+    assert tests.contains("失敗 1") && tests.contains("bad")
+    let _ = p.deck.apply(0, .Go(.Hooks))
+    assert shown(mut p).contains("POST /pay")
+    let _ = p.deck.apply(0, .Go(.Db))
+    assert shown(mut p).contains("select 'x'")
+}
+
+test "damaged reports are refused" {
+    let raw = busy_deck().encode(9_000_000_000)
+    let whole = raw.view_of()
+    for n in [0u64, 1, 50, whole.len() / 2, whole.len() - 1] {
+        let ok = try { let _ = Player.open(whole[0..n])?; true } catch { std.Malformed { .. } => false }
+        assert !ok
+    }
+}

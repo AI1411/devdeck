@@ -82,6 +82,7 @@ pub fn Deck.on_event(mut d: Deck, now: u64, ev: terminal.Event, raw: [u8], cmds:
     d.app.now = now
     let quit = pressed(ev, 'c', terminal.MOD_CTRL)
     if d.past is .Some(_) && !quit {
+        d.app.flash = ""
         let held = std.mem.take(mut d.past)
         if move held is .Some(r) {
             if r.view.mode == Mode.Normal {
