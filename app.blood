@@ -11,6 +11,8 @@ pub enum Ask {
     SaveLog(u64),
     Test(TestCmd),
     Replay(str),
+    /// 巻き戻しの表示に入る、または今に戻る。
+    Rewind,
 }
 
 pub struct App {
@@ -38,6 +40,12 @@ pub struct App {
     pub flash: str = "",
     /// 頼まれた仕事。行う側が取り出す。
     pub asks: Vec<Ask> = [],
+    /// 今の時刻。描画と `apply` の前に、外から入れる。中では時計を読まない。
+    pub now: u64 = 0,
+    /// 巻き戻した画面か。プロセスやアプリに働きかける操作は受け付けない。
+    pub frozen: bool = false,
+    /// 上の行の右側に、いつもの表示の代わりに出す文字。
+    pub banner: str = "",
     /// 直近の `ps` の結果。
     priv table: Vec<PsRow> = [],
 }
@@ -121,7 +129,7 @@ pub fn App.apply(mut a: App, move msg: Msg) -> tui.Action {
                 let same = a.procs[proc].phase.is_live() && a.procs[proc].phase.pid() == phase.pid()
                 a.procs[proc].phase = phase
                 if !same {
-                    a.procs[proc].since_ns = 0
+                    a.procs[proc].since_ns = a.now
                     a.procs[proc].members = []
                     a.procs[proc].usage = .None
                     a.procs[proc].ports = .None
@@ -164,6 +172,28 @@ pub fn App.has(a: App, tab: Tab) -> bool {
     }
 }
 
+pub fn App.names(a: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in a.procs { out.push(p.name.clone()) }
+    out
+}
+
+/// タブと選択、ログの見方を `b` に合わせる。中身は変えない。
+pub fn App.look_like(mut a: App, b: App) {
+    a.tab = b.tab
+    a.selected = b.selected
+    a.list_top = b.list_top
+    a.log_rows = b.log_rows
+    a.list_rows = b.list_rows
+    for i in 0..a.procs.len() {
+        a.procs[i].set_query(b.procs[i].query)
+        if a.procs[i].filter != b.procs[i].filter { a.procs[i].toggle_filter() }
+        a.procs[i].skip = b.procs[i].skip
+    }
+    for it in a.hooks.items { if it.id == b.hooks.sel { a.hooks.pick(b.hooks.sel); break } }
+    if b.tests.sel is .Some(i) { a.tests.pick(i) }
+}
+
 /// 表示中のタブの内容を `delta` 行動かす。
 pub fn App.scroll(mut a: App, delta: i64) {
     match a.tab {
@@ -188,6 +218,7 @@ priv fn App.step(mut a: App, down: bool) {
 /// 今の状態で意味のある操作か。
 pub fn App.can(a: App, act: Act) -> bool {
     let p = a.procs[a.selected]
+    if a.frozen && act.touches() { return false }
     match act {
         .NextHit | .PrevHit => p.hit_count() > 0,
         .Filter | .Unsearch => !p.query.is_empty(),
@@ -269,6 +300,7 @@ pub fn App.run_act(mut a: App, act: Act, cmds: std.sync.Channel<Cmd>) {
             a.mode = .Palette
         }
         .Help => { a.mode = .Help }
+        .Rewind => a.asks.push(.Rewind),
         .Quit => {
             // 2回目は猶予を待たない。
             let _ = cmds.send(if a.quitting { Cmd.Kill } else { Cmd.Shutdown })
@@ -416,14 +448,13 @@ priv fn item_rows(a: App) -> u64 { if a.procs.len() * 2 <= a.list_rows { 2 } els
 
 priv fn draw_list(mut a: App, mut v: tui.View<Msg>, width: u16) {
     let th = v.theme()
-    let now = v.now()
+    let now = a.now
     let tall = item_rows(a)
     let rows = a.list_rows / tall
     if a.selected < a.list_top { a.list_top = a.selected }
     if rows > 0 && a.selected >= a.list_top + rows { a.list_top = a.selected - rows + 1 }
     v.col_keyed("list", width: .fixed(width), height: .Fill, clip: true) { v =>
         for i in a.list_top..std.num.min<u64>(a.list_top + rows, a.procs.len()) {
-            if a.procs[i].phase.is_live() && a.procs[i].since_ns == 0 { a.procs[i].since_ns = now }
             let (mark, pen) = phase_mark(a.procs[i].phase, th)
             let on = i == a.selected
             v.indexed(i) { v =>
@@ -531,6 +562,14 @@ priv fn draw_bottom(mut a: App, mut v: tui.View<Msg>) {
         }
     } else if !a.flash.is_empty() {
         v.text(" ${a.flash}", foreground: th.accent.foreground, height: .fixed(1), width: .Fill)
+    } else if a.frozen {
+        tui.kit.key_hints(mut v, "hints", [
+            tui.kit.KeyHint { key: "←/→", label: "1秒ずつ" },
+            tui.kit.KeyHint { key: "[/]", label: "前後の出来事" },
+            tui.kit.KeyHint { key: "{/}", label: "最初/最後" },
+            tui.kit.KeyHint { key: "?", label: "キー操作" },
+            tui.kit.KeyHint { key: "Esc", label: "今に戻る" },
+        ])
     } else if a.tab == Tab.Db {
         tui.kit.key_hints(mut v, "hints", [
             tui.kit.KeyHint { key: "j/k", label: "選ぶ" },
@@ -615,7 +654,7 @@ pub fn App.draw(mut a: App, mut v: tui.View<Msg>) {
     a.log_rows = rows.to_u64().saturating_sub(4)
     let live = a.live_count()
     v.col(width: .Fill, height: .Fill) { v =>
-        draw_top(a, mut v, "${a.source}  $live/${a.procs.len()} 稼働中")
+        draw_top(a, mut v, if a.banner.is_empty() { "${a.source}  $live/${a.procs.len()} 稼働中" } else { a.banner.clone() })
         match a.tab {
             .Procs => v.row(width: .Fill, height: .Fill) { v =>
                 draw_list(mut a, mut v, list_width(cols))
@@ -624,7 +663,7 @@ pub fn App.draw(mut a: App, mut v: tui.View<Msg>) {
             },
             .Tests => a.tests.draw(mut v),
             .Hooks => a.hooks.draw(mut v),
-            .Db => a.db.draw(mut v),
+            .Db => a.db.draw(mut v, a.now),
         }
         draw_bottom(mut a, mut v)
     }

@@ -70,3 +70,11 @@ pub fn LogFile.write(mut f: LogFile, text: str, limit: u64 = LOG_FILE_BYTES) nee
     append_private(f.path, text)?
     f.size += text.len()
 }
+
+/// この地域の時刻と、協定世界時との差。わからなければ 0。
+pub fn zone_offset_ns(t: std.time.Timestamp) -> i64 needs { std.sys.Clock } {
+    let here = std.time.local(t) catch { std.sys.IoError { .. } => return 0 }
+    // 同じ文字の並びを協定世界時として読めば、差がそのまま出る。
+    let there = std.time.parse_rfc3339(std.time.format_datetime_utc(here)) catch { std.Malformed { .. } => return 0 }
+    there.ns - t.ns
+}

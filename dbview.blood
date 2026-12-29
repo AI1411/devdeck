@@ -198,9 +198,8 @@ priv fn draw_line(d: DbView, l: DbLine, on: bool, mut v: tui.View<Msg>) {
     }
 }
 
-pub fn DbView.draw(mut d: DbView, mut v: tui.View<Msg>) {
+pub fn DbView.draw(mut d: DbView, mut v: tui.View<Msg>, now: u64) {
     let th = v.theme()
-    let now = v.now()
     let rows = v.height().to_u64().saturating_sub(3)
     let cols = v.width().to_u64()
     let width = std.num.max<u64>(cols * 60 / 100, 16)
