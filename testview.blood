@@ -1,0 +1,226 @@
+/// テストのタブ。左に結果の木、右に選んだテストの出力を出す。
+namespace devdeck
+
+pub struct TestsView {
+    pub dir: str,
+    pub tree: TestTree,
+    /// 画面に出ている節。上から順。
+    pub rows: Vec<u64> = [],
+    /// 選んでいる節。実行し直しても、同じ名前のテストは同じ番号のまま。
+    pub sel: Option<u64> = .None,
+    pub list_top: u64 = 0,
+    pub out_at: Pos = Pos { top: 0, follow: false },
+    pub running: bool = false,
+    pub label: str = "",
+    /// 一度でも実行したか。
+    pub ever: bool = false,
+    priv dirty: bool = false,
+}
+
+pub fn TestsView.new(dir: str) -> TestsView { TestsView { dir: dir.clone(), tree: TestTree.new() } }
+
+pub fn TestsView.apply(mut t: TestsView, move msg: TestMsg) {
+    match move msg {
+        .Begin { label, targets } => {
+            t.running = true
+            t.ever = true
+            t.label = label
+            t.tree.begin(targets)
+        }
+        .Events(events) => { for e in events { t.tree.apply(e) } }
+        .Stderr(text) => t.tree.apply_stderr(text),
+        .End { finished, trouble } => {
+            t.running = false
+            t.tree.end(finished)
+            t.tree.trouble = trouble
+            if finished && t.sel is .None { t.select_failure() }
+        }
+    }
+    t.dirty = true
+}
+
+/// 最初に見せる失敗を選ぶ。
+priv fn TestsView.select_failure(mut t: TestsView) {
+    t.dirty = true
+    t.refresh()
+    for i in t.rows {
+        if !is_bad(t.tree.nodes[i].state) { continue }
+        t.sel = .Some(i)
+        // 中に失敗したテストがあれば、一番下まで進む。
+        let deeper = false
+        for c in t.tree.nodes[i].children { if !t.tree.nodes[c].gone && is_bad(t.tree.nodes[c].state) { deeper = true } }
+        if !deeper { return }
+    }
+}
+
+/// 結果をまとめ直し、選んでいる節が隠れたら、見えている親に移す。
+pub fn TestsView.refresh(mut t: TestsView) {
+    if !t.dirty { return }
+    t.dirty = false
+    t.tree.settle()
+    t.rows = t.tree.visible()
+    if t.sel is .Some(i) && !t.rows.contains(i) {
+        // 直ったテストは枝ごと閉じる。見ている最中なら開いたままにして、結果を見せる。
+        let up: Option<u64> = if t.tree.nodes[i].gone { .None } else { t.tree.nodes[i].parent }
+        while up is .Some(p) {
+            if t.tree.nodes[p].open is .None { t.tree.nodes[p].open = .Some(true) }
+            up = t.tree.nodes[p].parent
+        }
+        t.rows = t.tree.visible()
+        while t.sel is .Some(k) && !t.rows.contains(k) { t.sel = t.tree.nodes[k].parent }
+    }
+}
+
+priv fn TestsView.row_of(t: TestsView) -> u64 {
+    if t.sel is .Some(s) { for k in 0..t.rows.len() { if t.rows[k] == s { return k } } }
+    0
+}
+
+pub fn TestsView.pick(mut t: TestsView, i: u64) {
+    if i >= t.tree.nodes.len() { return }
+    if !(t.sel is .Some(s) && s == i) { t.out_at = Pos { top: 0, follow: false } }
+    t.sel = .Some(i)
+}
+
+pub fn TestsView.move_by(mut t: TestsView, down: bool) {
+    t.refresh()
+    let n = t.rows.len()
+    if n == 0 { return }
+    let k = t.row_of()
+    let to = if t.sel is .None { 0 } else if down { (k + 1) % n } else { (k + n - 1) % n }
+    t.pick(t.rows[to])
+}
+
+priv fn has_children(t: TestsView, i: u64) -> bool {
+    for c in t.tree.nodes[i].children { if !t.tree.nodes[c].gone { return true } }
+    false
+}
+
+pub fn TestsView.set_open(mut t: TestsView, open: bool) {
+    t.refresh()
+    if t.sel is .Some(i) {
+        if open {
+            if has_children(t, i) { t.tree.nodes[i].open = .Some(true) }
+        } else if has_children(t, i) && t.tree.is_open(i) {
+            t.tree.nodes[i].open = .Some(false)
+        } else if t.tree.nodes[i].parent is .Some(p) {
+            t.pick(p)
+        }
+        t.dirty = true
+    }
+}
+
+pub fn TestsView.toggle_open(mut t: TestsView) {
+    if t.sel is .Some(i) { t.set_open(!t.tree.is_open(i)) }
+}
+
+pub fn TestsView.scroll(mut t: TestsView, delta: i64, rows: u64) {
+    if t.sel is .Some(i) { t.out_at = scroll_pos(t.out_at, delta, t.tree.nodes[i].output.first(), t.tree.nodes[i].output.end(), rows) }
+}
+
+pub fn TestsView.count_text(t: TestsView) -> str {
+    let c = t.tree.count
+    let out = "成功 ${c.passed}  失敗 ${c.failed}"
+    if c.broken > 0 { out.push("  ビルド失敗 ${c.broken}") }
+    if c.skipped > 0 { out.push("  スキップ ${c.skipped}") }
+    out
+}
+
+/// タブに付ける印。
+pub fn TestsView.badge(t: TestsView) -> str {
+    let bad = t.tree.count.failed + t.tree.count.broken
+    if t.running { "…" } else if bad > 0 { "✕$bad" } else if t.ever && t.tree.count.passed > 0 { "✓" } else { "" }
+}
+
+priv fn state_mark(s: TestState, th: tui.Theme) -> (str, tui.InkPen) {
+    match s {
+        .Unknown => ("·", th.faint),
+        .Running => ("◐", th.warn),
+        .Pass => ("✓", th.ok),
+        .Fail => ("✕", th.danger),
+        .Skip => ("−", th.quiet),
+        .BuildFail => ("✕", th.danger),
+    }
+}
+
+pub fn millis_text(ms: u64) -> str {
+    if ms < 1000 { return "${ms}ms" }
+    "${ms / 1000}.${ms % 1000 / 100}s"
+}
+
+priv fn draw_tree(mut t: TestsView, mut v: tui.View<Msg>, width: u16, rows: u64) {
+    let th = v.theme()
+    let at = t.row_of()
+    t.list_top = std.num.min<u64>(t.list_top, t.rows.len().saturating_sub(rows))
+    if at < t.list_top { t.list_top = at }
+    if rows > 0 && at >= t.list_top + rows { t.list_top = at - rows + 1 }
+    v.col_keyed("tests", width: .fixed(width), height: .Fill, clip: true) { v =>
+        for k in t.list_top..std.num.min<u64>(t.list_top + rows, t.rows.len()) {
+            let i = t.rows[k]
+            let n = t.tree.nodes[i]
+            let on = t.sel is .Some(s) && s == i
+            let (mark, pen) = state_mark(n.state, th)
+            let arrow = if !has_children(t, i) { " " } else if t.tree.is_open(i) { "▾" } else { "▸" }
+            let pad = ""
+            for _ in 0..n.depth { pad.push("  ") }
+            v.indexed(i) { v =>
+                v.row_keyed("test", width: .Fill, height: .fixed(1), gap: 1, padding: .x(1), selected: on,
+                    background: if on { th.selected } else { ui.tokens.PackedColor.default() }) { v =>
+                    v.text("$pad$arrow$mark", height: .fixed(1), foreground: pen.foreground)
+                    v.text(n.label, width: .Fill, height: .fixed(1), foreground: th.text.foreground, bold: on)
+                    let note = if n.state == TestState.BuildFail { "ビルド失敗" } else if n.elapsed_ms > 0 { millis_text(n.elapsed_ms) } else { "" }
+                    v.text(note, height: .fixed(1), foreground: if n.state == TestState.BuildFail { pen.foreground } else { th.quiet.foreground })
+                }
+                v.on_click(.PickTest(i))
+            }
+        }
+    }
+}
+
+priv fn draw_output(t: TestsView, mut v: tui.View<Msg>, rows: u64) {
+    let th = v.theme()
+    v.col_keyed("output", width: .Fill, height: .Fill, clip: true, padding: .x(1)) { v =>
+        if !t.tree.trouble.is_empty() {
+            v.text("実行できませんでした", foreground: th.danger.foreground, height: .fixed(1))
+            v.divider(foreground: th.border)
+            for line in std.text.lines(t.tree.trouble) { v.text(line, height: .fixed(1), width: .Fill, foreground: th.text.foreground) }
+        } else if t.sel is .Some(i) {
+            let n = t.tree.nodes[i]
+            v.row(width: .Fill, height: .fixed(1), gap: 2) { v =>
+                v.text(if n.name.is_empty() { n.pkg } else { n.name }, foreground: th.title.foreground, bold: true, width: .Fill, height: .fixed(1))
+                v.text(millis_text(n.elapsed_ms), foreground: th.quiet.foreground, height: .fixed(1))
+            }
+            v.divider(foreground: th.border)
+            let first = n.output.first()
+            let top = pos_top(t.out_at, first, n.output.end(), rows)
+            if n.output.end() == first { v.text("出力はありません", foreground: th.quiet.foreground) }
+            for k in top..std.num.min<u64>(top + rows, n.output.end()) { draw_segs(mut v, n.output.line(k)) }
+        } else if !t.ever {
+            v.text("${t.dir} の .go を保存すると、そのパッケージのテストが動きます。", foreground: th.text.foreground, wrap: true)
+            v.text("変更したパッケージを使っている側のテストは動きません。a ですべて実行します。", foreground: th.quiet.foreground, wrap: true)
+        }
+    }
+}
+
+pub fn TestsView.draw(mut t: TestsView, mut v: tui.View<Msg>) {
+    t.refresh()
+    let th = v.theme()
+    let rows = v.height().to_u64().saturating_sub(4)
+    let cols = v.width().to_u64()
+    let width = std.num.clamp<u64>(cols * 45 / 100, 16, 60).to_u16()
+    v.col(width: .Fill, height: .Fill) { v =>
+        v.row(width: .Fill, height: .fixed(1), gap: 2, padding: .x(1)) { v =>
+            if t.running {
+                v.text("実行中 ${t.label}", foreground: th.warn.foreground, height: .fixed(1), width: .Fill)
+            } else {
+                v.text(if t.ever { t.label } else { "まだ実行していません" }, foreground: th.quiet.foreground, height: .fixed(1), width: .Fill)
+            }
+            v.text(t.count_text(), foreground: if t.tree.count.failed + t.tree.count.broken > 0 { th.danger.foreground } else { th.text.foreground }, height: .fixed(1))
+        }
+        v.row(width: .Fill, height: .Fill) { v =>
+            draw_tree(mut t, mut v, width, rows + 1)
+            v.divider(axis: .Vertical, foreground: th.border)
+            draw_output(t, mut v, rows.saturating_sub(1))
+        }
+    }
+}

@@ -1,0 +1,272 @@
+/// `go test -json` の読み取り、結果の木、テストのタスクを確かめる。
+namespace devdeck
+
+priv fn apply_lines(mut t: TestTree, raw: str) {
+    for line in std.text.lines(raw) { if parse_go_event(line) is .Some(e) { t.apply(e) } }
+}
+
+priv fn everything() -> Vec<TestTarget> { [] }
+
+/// `test` の1行。
+priv fn ev(action: str, pkg: str, name: str = "", more: str = "") -> str {
+    let out = "{\"Action\":\"$action\",\"Package\":\"$pkg\""
+    if !name.is_empty() { out.push(",\"Test\":\"$name\"") }
+    out.push(more)
+    out.push("}\n")
+    out
+}
+
+priv fn state_of(t: TestTree, pkg: str, name: str) -> TestState {
+    for n in t.nodes { if n.pkg == pkg && n.name == name && !n.gone { return n.state } }
+    .Unknown
+}
+
+priv fn failing_run() -> str {
+    let raw = ev("start", "x/a")
+    raw.push(ev("run", "x/a", "TestT"))
+    raw.push(ev("run", "x/a", "TestT/one"))
+    raw.push(ev("pass", "x/a", "TestT/one", ",\"Elapsed\":0.01"))
+    raw.push(ev("run", "x/a", "TestT/two"))
+    raw.push(ev("output", "x/a", "TestT/two", ",\"Output\":\"=== RUN   TestT/two\\n\""))
+    raw.push(ev("output", "x/a", "TestT/two", ",\"Output\":\"    a_test.go:9: 壊れた\\n\""))
+    raw.push(ev("fail", "x/a", "TestT/two", ",\"Elapsed\":1.25"))
+    raw.push(ev("fail", "x/a", "TestT", ",\"Elapsed\":1.26"))
+    raw.push(ev("run", "x/a", "TestOK"))
+    raw.push(ev("pass", "x/a", "TestOK"))
+    raw.push(ev("run", "x/a", "TestSkip"))
+    raw.push(ev("skip", "x/a", "TestSkip"))
+    raw.push(ev("fail", "x/a", "", ",\"Elapsed\":1.3"))
+    raw
+}
+
+test "builds a tree and carries a failure up to the package" {
+    let t = TestTree.new()
+    t.begin(everything())
+    apply_lines(mut t, failing_run())
+    t.end(true)
+    assert state_of(t, "x/a", "") == TestState.Fail && state_of(t, "x/a", "TestT") == TestState.Fail
+    assert state_of(t, "x/a", "TestT/one") == TestState.Pass && state_of(t, "x/a", "TestT/two") == TestState.Fail
+    assert t.count == TestCount { passed: 2, failed: 1, skipped: 1, broken: 0 }
+    // 失敗した枝だけが開く。
+    let names: Vec<str> = []
+    for i in t.visible() { names.push(t.nodes[i].label.clone()) }
+    assert names == ["x/a", "TestT", "one", "two", "TestOK", "TestSkip"].to_vec()
+    for n in t.nodes {
+        if n.name == "TestT/two" { assert plain_log(n.output) == "    a_test.go:9: 壊れた\n" && n.elapsed_ms == 1250 }
+    }
+    assert t.failed_targets() == [TestTarget { pkg: "x/a", tests: ["TestT"] }].to_vec()
+}
+
+test "a rerun replaces old results and drops tests that are gone" {
+    let t = TestTree.new()
+    t.begin(everything())
+    apply_lines(mut t, failing_run())
+    t.end(true)
+    // 失敗分だけの再実行。ほかのテストの結果は残る。
+    t.begin(t.failed_targets())
+    let raw = ev("start", "x/a")
+    raw.push(ev("run", "x/a", "TestT"))
+    raw.push(ev("run", "x/a", "TestT/one"))
+    raw.push(ev("pass", "x/a", "TestT/one"))
+    raw.push(ev("pass", "x/a", "TestT"))
+    raw.push(ev("pass", "x/a"))
+    apply_lines(mut t, raw)
+    t.end(true)
+    assert state_of(t, "x/a", "") == TestState.Pass
+    assert state_of(t, "x/a", "TestT/two") == TestState.Unknown
+    assert t.count == TestCount { passed: 2, failed: 0, skipped: 1, broken: 0 }
+    // 全体の実行では、出てこなかったテストは消えたとみなす。
+    t.begin(everything())
+    let raw = ev("start", "x/a")
+    raw.push(ev("run", "x/a", "TestOK"))
+    raw.push(ev("pass", "x/a", "TestOK"))
+    raw.push(ev("pass", "x/a"))
+    apply_lines(mut t, raw)
+    t.end(true)
+    assert t.count == TestCount { passed: 1, failed: 0, skipped: 0, broken: 0 }
+}
+
+test "keeps the selected test in view while it reruns and passes" {
+    let v = TestsView.new("/src")
+    v.apply(.Begin { label: "すべて", targets: [] })
+    let bad = ev("start", "x/a")
+    for n in ["TestT", "TestT/c/d"] { bad.push(ev("run", "x/a", n)) }
+    for n in ["TestT/c/d", "TestT", ""] { bad.push(ev("fail", "x/a", n)) }
+    apply_lines(mut v.tree, bad)
+    v.apply(.End { finished: true, trouble: "" })
+    v.refresh()
+    let sel = v.sel ?? 0
+    assert v.tree.nodes[sel].name == "TestT/c/d"
+    v.apply(.Begin { label: "", targets: v.tree.failed_targets() })
+    apply_lines(mut v.tree, ev("start", "x/a"))
+    v.apply(.Events([]))
+    v.refresh()
+    assert v.sel is .Some(a) && a == sel
+    for n in ["TestT", "TestT/c/d"] { apply_lines(mut v.tree, ev("run", "x/a", n)) }
+    for n in ["TestT/c/d", "TestT", ""] { apply_lines(mut v.tree, ev("pass", "x/a", n)) }
+    v.apply(.End { finished: true, trouble: "" })
+    v.refresh()
+    assert v.sel is .Some(b) && b == sel && v.rows.contains(sel)
+    assert v.tree.nodes[sel].state == TestState.Pass
+}
+
+test "tells a build failure from a test failure" {
+    let t = TestTree.new()
+    t.begin(everything())
+    let raw = "{\"ImportPath\":\"x/b [x/b.test]\",\"Action\":\"build-output\",\"Output\":\"b_test.go:5:30: undefined: undefined\\n\"}\n"
+    raw.push("{\"ImportPath\":\"x/b [x/b.test]\",\"Action\":\"build-fail\"}\n")
+    raw.push(ev("start", "x/b"))
+    raw.push(ev("output", "x/b", "", ",\"Output\":\"FAIL\\tx/b [build failed]\\n\""))
+    raw.push(ev("fail", "x/b", "", ",\"Elapsed\":0,\"FailedBuild\":\"x/b [x/b.test]\""))
+    apply_lines(mut t, raw)
+    t.end(true)
+    assert t.nodes[0].state == TestState.BuildFail
+    assert plain_log(t.nodes[0].output).contains("undefined: undefined")
+    assert t.count == TestCount { passed: 0, failed: 0, skipped: 0, broken: 1 }
+    assert t.failed_targets() == [TestTarget { pkg: "x/b" }].to_vec()
+    // 1.24 より前の go。
+    let old = TestTree.new()
+    old.begin(everything())
+    let raw = ev("output", "x/b", "", ",\"Output\":\"FAIL\\tx/b [build failed]\\n\"")
+    raw.push(ev("fail", "x/b"))
+    apply_lines(mut old, raw)
+    old.apply_stderr("# x/b [x/b.test]\nb_test.go:5:30: undefined: y\n")
+    old.end(true)
+    assert old.nodes[0].state == TestState.BuildFail && plain_log(old.nodes[0].output).contains("undefined: y")
+}
+
+test "a test cut off by a crash counts as failed" {
+    let t = TestTree.new()
+    t.begin(everything())
+    let raw = ev("start", "x/a")
+    raw.push(ev("run", "x/a", "TestExit"))
+    raw.push(ev("fail", "x/a"))
+    apply_lines(mut t, raw)
+    t.end(true)
+    assert t.count.failed == 1 && state_of(t, "x/a", "TestExit") == TestState.Fail
+}
+
+test "stays quick with many tests" {
+    let v = TestsView.new("/src")
+    v.apply(.Begin { label: "すべて", targets: [] })
+    let events: Vec<GoEvent> = []
+    for p in 0u64..20 {
+        events.push(GoEvent { action: "start", pkg: "x/p$p" })
+        for i in 0u64..100 {
+            events.push(GoEvent { action: "run", pkg: "x/p$p", name: "Test$i" })
+            events.push(GoEvent { action: if i == 7 { "fail" } else { "pass" }, pkg: "x/p$p", name: "Test$i" })
+        }
+        events.push(GoEvent { action: "fail", pkg: "x/p$p" })
+    }
+    v.apply(.Events(move events))
+    v.apply(.End { finished: true, trouble: "" })
+    v.refresh()
+    assert v.tree.count == TestCount { passed: 1980, failed: 20, skipped: 0, broken: 0 }
+    assert v.rows.len() == 2020
+    let t = tui.TestApp.new<Msg>(100, 24)
+    for _ in 0u64..200 { v.move_by(true) }
+    t.draw { mut w => v.draw(mut w) }
+    assert t.contains("失敗 20")
+}
+
+test "quotes test names for -run" {
+    assert run_pattern(["TestA", "TestB(1)+"].to_vec()) == "^(TestA|TestB\\(1\\)\\+)$"
+}
+
+test "maps files to package folders" {
+    assert package_dir("/src", "/src/a.go") is .Some(d) && d == "."
+    assert package_dir("/src", "/src/x/y/a_test.go") is .Some(e) && e == "./x/y"
+    assert package_dir("/src", "/src/x/testdata/in/a.go") is .Some(f) && f == "./x"
+    assert package_dir("/src", "/srcs/a.go") is .None
+    assert package_dir("/src", "/src/a.txt") is .None
+}
+
+/// `End` までの知らせを `v` に入れる。
+priv fn until_end(mut v: TestsView, inbox: std.sync.Channel<Msg>) -> bool {
+    while true {
+        match inbox.recv_timeout(120_000_000_000) {
+            .Ok(m) => match move m {
+                .Test(x) => {
+                    let done = x is .End { .. }
+                    v.apply(move x)
+                    if done { return true }
+                }
+                _ => {}
+            },
+            .Err(_) => return false,
+        }
+    }
+    false
+}
+
+test "runs go, reruns only failures and stops on a new command" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys } {
+        in_temp("go") { dir =>
+            put_file("$dir/go.mod", "module example.com/shop\n\ngo 1.21\n")?
+            put_file("$dir/ok/ok_test.go", "package ok\n\nimport \"testing\"\n\nfunc TestOK(t *testing.T) {}\n")?
+            let flip = "package flip\n\nimport (\"os\"; \"testing\")\n\nfunc TestGood(t *testing.T) {}\nfunc TestFlip(t *testing.T) { if _, e := os.Stat(\"fixed\"); e != nil { t.Fatal(\"直っていない\") } }\n"
+            put_file("$dir/flip/flip_test.go", flip)?
+            let wake = terminal.WakeChannel.open()
+            defer terminal.WakeChannel.close(move wake)
+            let ui = wake.waker()
+            let cmds = std.sync.Channel.new<TestCmd>(0)
+            defer std.sync.Channel.release(move cmds)
+            let inbox = std.sync.Channel.new<Msg>(0)
+            defer std.sync.Channel.release(move inbox)
+            let v = TestsView.new(dir)
+            scope {
+                let t = fork { test_worker(dir, cmds, inbox, ui) }
+                let _ = cmds.send(.All)
+                let first = until_end(mut v, inbox)
+                let one = v.tree.count
+                let targets = v.tree.failed_targets()
+                let wrote = try { put_file("$dir/flip/fixed", "")?; true } catch { std.sys.IoError { .. } => false }
+                let _ = cmds.send(.Failed(targets.clone()))
+                let second = until_end(mut v, inbox)
+                let two = v.tree.count
+                // 長いテストの途中で次の指示を出すと、前の実行は打ち切られる。
+                let slow = "package ok\n\nimport (\"testing\"; \"time\")\n\nfunc TestOK(t *testing.T) { time.Sleep(60 * time.Second) }\n"
+                wrote = wrote && try { put_file("$dir/ok/ok_test.go", slow)?; true } catch { std.sys.IoError { .. } => false }
+                let _ = cmds.send(.Files(["$dir/ok/ok_test.go"].to_vec()))
+                let _ = inbox.recv_timeout(10_000_000_000)
+                let _ = cmds.send(.Files(["$dir/flip/flip_test.go"].to_vec()))
+                let cut = until_end(mut v, inbox)
+                std.sync.Channel.close(cmds)
+                t.join_ok()
+                assert first && second && wrote && cut
+                assert one == TestCount { passed: 2, failed: 1, skipped: 0, broken: 0 }
+                assert targets == [TestTarget { pkg: "example.com/shop/flip", tests: ["TestFlip"] }].to_vec()
+                assert two == TestCount { passed: 3, failed: 0, skipped: 0, broken: 0 }
+            }
+        }?
+    }
+}
+
+test "tabs show only what is configured and carry a mark" {
+    let a = App.new("devdeck.toml", [ProcSpec { name: "api", command: "x", cwd: "/" }].to_vec())
+    let cmds = std.sync.Channel.new<Cmd>(0)
+    defer std.sync.Channel.release(move cmds)
+    let _ = a.on_event(tap('2'), b"", cmds)
+    assert a.tab == Tab.Procs
+    a.tests = TestsView.new("/src")
+    let _ = a.apply(.Test(.Begin { label: "すべて", targets: [] }))
+    let events: Vec<GoEvent> = []
+    for line in std.text.lines(failing_run()) { if parse_go_event(line) is .Some(e) { events.push(e) } }
+    let _ = a.apply(.Test(.Events(move events)))
+    let _ = a.apply(.Test(.End { finished: true, trouble: "" }))
+    let t = tui.TestApp.new<Msg>(100, 24)
+    t.draw { mut v => a.draw(mut v) }
+    assert t.row(0).contains("2 テスト ✕1")
+    let _ = a.on_event(tap('2'), b"", cmds)
+    t.draw { mut v => a.draw(mut v) }
+    // 最初の失敗が選ばれて、出力が見える。
+    assert t.contains("a_test.go:9: 壊れた") && t.contains("成功 2  失敗 1  スキップ 1") && t.contains("1.2s")
+    let _ = a.on_event(tap('r'), b"", cmds)
+    assert a.asks.len() == 1 && a.asks[0] is .Test(.Failed(g)) && g.len() == 1
+    let _ = a.on_event(tap(terminal.KEY_LEFT), b"", cmds)
+    let _ = a.on_event(tap(terminal.KEY_LEFT), b"", cmds)
+    t.draw { mut v => a.draw(mut v) }
+    assert !t.contains("two") && t.contains("TestT")
+}
+
+priv fn tap(code: u32) -> terminal.Event { .Key { code, mods: 0, kind: terminal.KEY_PRESS } }

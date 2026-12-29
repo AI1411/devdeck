@@ -5,7 +5,17 @@ namespace devdeck
 @derive(Copy, Eq, Show)
 pub enum Mode { Normal, Search, Palette, Help }
 
+/// 画面の外で行う仕事。
+pub enum Ask {
+    /// このプロセスのログをファイルに書く。
+    SaveLog(u64),
+    Test(TestCmd),
+}
+
 pub struct App {
+    pub tab: Tab = .Procs,
+    /// `[test]` がなければ、フォルダは空の文字列。
+    pub tests: TestsView,
     pub source: str,
     pub procs: Vec<ProcView>,
     pub selected: u64 = 0,
@@ -23,8 +33,8 @@ pub struct App {
     pub palette: Palette,
     /// 下の行に出すお知らせ。次のキーで消える。
     pub flash: str = "",
-    /// ログの保存を頼まれたプロセス。ファイルを書く側が取り出す。
-    pub save: Option<u64> = .None,
+    /// 頼まれた仕事。行う側が取り出す。
+    pub asks: Vec<Ask> = [],
     /// 直近の `ps` の結果。
     priv table: Vec<PsRow> = [],
 }
@@ -34,7 +44,7 @@ pub fn App.new(source: str, specs: Vec<ProcSpec>) -> App {
     for s in specs { procs.push(ProcView.new(s.name, s.command)) }
     App {
         source: source.clone(), procs: move procs, sent_size: (0, 0), defs: act_defs(),
-        search: tui.TextInputState.single_line(), palette: Palette.new([]),
+        search: tui.TextInputState.single_line(), palette: Palette.new([]), tests: TestsView.new(""),
     }
 }
 
@@ -130,12 +140,37 @@ pub fn App.apply(mut a: App, move msg: Msg) -> tui.Action {
         }
         .AllStopped => return .Quit,
         .Select(i) => { if i < a.procs.len() { a.selected = i } }
+        .Go(tab) => { if a.has(tab) { a.tab = tab } }
+        .Test(m) => a.tests.apply(move m),
+        .PickTest(i) => a.tests.pick(i),
     }
     .Redraw
 }
 
-/// 選択中のログを `delta` 行動かす。
-pub fn App.scroll(mut a: App, delta: i64) { a.procs[a.selected].scroll(delta, a.log_rows) }
+/// 設定に書かれた機能のタブか。
+pub fn App.has(a: App, tab: Tab) -> bool {
+    match tab {
+        .Procs => true,
+        .Tests => !a.tests.dir.is_empty(),
+    }
+}
+
+/// 表示中のタブの内容を `delta` 行動かす。
+pub fn App.scroll(mut a: App, delta: i64) {
+    match a.tab {
+        .Procs => a.procs[a.selected].scroll(delta, a.log_rows),
+        .Tests => a.tests.scroll(delta, a.log_rows),
+    }
+}
+
+/// 表示中のタブの選択を1つ動かす。
+priv fn App.step(mut a: App, down: bool) {
+    let n = a.procs.len()
+    match a.tab {
+        .Procs => { a.selected = if down { (a.selected + 1) % n } else { (a.selected + n - 1) % n } }
+        .Tests => a.tests.move_by(down),
+    }
+}
 
 /// 今の状態で意味のある操作か。
 pub fn App.can(a: App, act: Act) -> bool {
@@ -143,7 +178,9 @@ pub fn App.can(a: App, act: Act) -> bool {
     match act {
         .NextHit | .PrevHit => p.hit_count() > 0,
         .Filter | .Unsearch => !p.query.is_empty(),
-        .Down | .Up => a.procs.len() > 1,
+        .Down | .Up => a.tab != Tab.Procs || a.procs.len() > 1,
+        .Go(tab) => tab != a.tab && a.has(tab),
+        .TestFailed => a.tests.tree.count.failed + a.tests.tree.count.broken > 0,
         .StopAll => { for q in a.procs { if can_stop(q.phase) { return true } }; false }
         .StartAll => { for q in a.procs { if !can_stop(q.phase) { return true } }; false }
         .Left => p.skip > 0,
@@ -165,21 +202,30 @@ priv fn choices(a: App) -> Vec<Choice> {
     }
     for d in a.defs {
         let per_proc = d.act == Act.Toggle || d.act == Act.Restart || d.act == Act.Down || d.act == Act.Up || d.act == Act.Palette
-        if !per_proc && a.can(d.act) { out.push(Choice { act: d.act, proc: .None, title: d.title.clone(), keys: d.keys.clone() }) }
+        let here = d.tab is .None || (d.tab is .Some(t) && t == a.tab)
+        if here && !per_proc && a.can(d.act) { out.push(Choice { act: d.act, proc: .None, title: d.title.clone(), keys: d.keys.clone() }) }
     }
     out
 }
 
+/// 端まで送るときの行数。
+priv const SCROLL_ALL: i64 = 1_000_000_000
+
 /// 1つの操作を行う。
 pub fn App.run_act(mut a: App, act: Act, cmds: std.sync.Channel<Cmd>) {
     let i = a.selected
-    let n = a.procs.len()
     let rows = a.log_rows
     let page = std.num.max<u64>(rows, 2).to_i64() - 1
     if !a.can(act) { return }
     match act {
-        .Down => { a.selected = (i + 1) % n }
-        .Up => { a.selected = (i + n - 1) % n }
+        .Down => a.step(true),
+        .Up => a.step(false),
+        .Go(tab) => { a.tab = tab }
+        .TestAll => a.asks.push(.Test(.All)),
+        .TestFailed => a.asks.push(.Test(.Failed(a.tests.tree.failed_targets()))),
+        .Open => a.tests.set_open(true),
+        .Close => a.tests.set_open(false),
+        .OpenClose => a.tests.toggle_open(),
         .Toggle => { let _ = cmds.send(if can_stop(a.procs[i].phase) { Cmd.Stop(i) } else { Cmd.Start(i) }) }
         .Restart => { let _ = cmds.send(.Restart(i)) }
         .StartAll => { let _ = cmds.send(.StartAll) }
@@ -187,8 +233,8 @@ pub fn App.run_act(mut a: App, act: Act, cmds: std.sync.Channel<Cmd>) {
         .RestartAll => { let _ = cmds.send(.RestartAll) }
         .PageUp => a.scroll(-page),
         .PageDown => a.scroll(page),
-        .Top => a.procs[i].set_pos(Pos { top: a.procs[i].first(), follow: false }),
-        .Bottom => a.procs[i].set_pos(Pos {}),
+        .Top => a.scroll(-SCROLL_ALL),
+        .Bottom => a.scroll(SCROLL_ALL),
         .Left => { a.procs[i].skip = a.procs[i].skip.saturating_sub(8) }
         .Right => { a.procs[i].skip += 8 }
         .Search => {
@@ -200,7 +246,7 @@ pub fn App.run_act(mut a: App, act: Act, cmds: std.sync.Channel<Cmd>) {
         .PrevHit => a.procs[i].jump(false, rows),
         .Filter => a.procs[i].toggle_filter(),
         .Unsearch => a.procs[i].set_query(""),
-        .Save => { a.save = .Some(i) }
+        .Save => a.asks.push(.SaveLog(i)),
         .Clear => a.procs[i].clear_log(),
         .Palette => {
             a.palette = Palette.new(choices(a))
@@ -260,7 +306,7 @@ priv fn on_palette(mut a: App, ev: terminal.Event, raw: [u8], cmds: std.sync.Cha
             a.mode = .Normal
             if a.palette.at < a.palette.found.len() {
                 let c = a.palette.all[a.palette.found[a.palette.at]].clone()
-                if c.proc is .Some(i) { a.selected = i }
+                if c.proc is .Some(i) { a.selected = i; a.tab = .Procs }
                 // 「ログを見る」は、選ぶだけで済んでいる。
                 if !(c.act == Act.Down && c.proc is .Some(_)) { a.run_act(c.act, cmds) }
             }
@@ -295,7 +341,7 @@ pub fn App.on_event(mut a: App, ev: terminal.Event, raw: [u8], cmds: std.sync.Ch
         .Help => { a.mode = .Normal; return .Redraw }
         .Normal => {}
     }
-    match act_for(a.defs, ev) {
+    match act_for(a.defs, a.tab, ev) {
         .Some(act) => { a.run_act(act, cmds); .Redraw }
         .None => .Redraw,
     }
@@ -405,10 +451,7 @@ priv fn draw_log(a: App, mut v: tui.View<Msg>) {
             let line = p.log.line(n)
             if !p.query.is_empty() { line = highlight(line, p.query, p.cur is .Some(c) && c == n) }
             let segs = skip_columns(line, p.skip)
-            v.rich(width: .Fill, height: .fixed(1), foreground: th.text.foreground) { v =>
-                if segs.is_empty() { v.span(" ") }
-                for s in segs { v.span(s.text, s.style) }
-            }
+            draw_segs(mut v, segs)
         }
     }
 }
@@ -416,7 +459,13 @@ priv fn draw_log(a: App, mut v: tui.View<Msg>) {
 priv fn draw_help(a: App, mut v: tui.View<Msg>) {
     let th = v.theme()
     // 低い画面では2列にして、すべて見えるようにする。
-    let n = a.defs.len()
+    let defs: Vec<ActDef> = []
+    for d in a.defs {
+        if d.tab is .Some(t) && t != a.tab { continue }
+        if d.act is .Go(t) && !a.has(t) { continue }
+        defs.push(d.clone())
+    }
+    let n = defs.len()
     let columns: u64 = if n + 4 > v.height().to_u64() && v.width() >= 78 { 2 } else { 1 }
     let per = (n + columns - 1) / columns
     let width: u16 = if columns == 2 { std.num.min<u64>(v.width().to_u64(), 88).to_u16() } else { 50 }
@@ -426,8 +475,8 @@ priv fn draw_help(a: App, mut v: tui.View<Msg>) {
                 for c in 0..columns {
                     let at = c * per + r
                     if at < n {
-                        v.text(a.defs[at].keys, width: .fixed(8), foreground: th.accent.foreground, bold: true, height: .fixed(1))
-                        v.text(a.defs[at].title, width: .Fill, foreground: th.text.foreground, height: .fixed(1))
+                        v.text(defs[at].keys, width: .fixed(8), foreground: th.accent.foreground, bold: true, height: .fixed(1))
+                        v.text(defs[at].title, width: .Fill, foreground: th.text.foreground, height: .fixed(1))
                     }
                 }
             }
@@ -466,6 +515,14 @@ priv fn draw_bottom(mut a: App, mut v: tui.View<Msg>) {
         }
     } else if !a.flash.is_empty() {
         v.text(" ${a.flash}", foreground: th.accent.foreground, height: .fixed(1), width: .Fill)
+    } else if a.tab == Tab.Tests {
+        tui.kit.key_hints(mut v, "hints", [
+            tui.kit.KeyHint { key: "a", label: "全テスト" },
+            tui.kit.KeyHint { key: "r", label: "失敗分を再実行" },
+            tui.kit.KeyHint { key: "Enter", label: "開閉" },
+            tui.kit.KeyHint { key: "?", label: "キー操作" },
+            tui.kit.KeyHint { key: "q", label: "終了" },
+        ])
     } else {
         tui.kit.key_hints(mut v, "hints", [
             tui.kit.KeyHint { key: "s", label: "起動/停止" },
@@ -478,6 +535,45 @@ priv fn draw_bottom(mut a: App, mut v: tui.View<Msg>) {
     }
 }
 
+/// タブに付ける印。見ていないタブの変化にも気づけるようにする。
+priv fn badge(a: App, tab: Tab) -> str {
+    match tab {
+        .Procs => {
+            let bad: u64 = 0
+            for p in a.procs {
+                let failed = match p.phase { .Exited { code } => code != 0, .Crashed { .. } | .Failed | .Unready { .. } | .Retrying { .. } => true, _ => false }
+                if failed { bad += 1 }
+            }
+            if bad > 0 { "✕$bad" } else { "" }
+        }
+        .Tests => a.tests.badge(),
+    }
+}
+
+priv fn draw_top(a: App, mut v: tui.View<Msg>, right: str) {
+    let th = v.theme()
+    let shown: u64 = 0
+    for t in TABS { if a.has(t) { shown += 1 } }
+    if shown == 1 { tui.kit.status_bar(mut v, "top", "devdeck", right); return }
+    v.row_keyed("top", width: .Fill, height: .fixed(1), gap: 1, padding: .x(1), background: th.sunken) { v =>
+        for i in 0..TABS.len() {
+            let t = TABS[i]
+            if !a.has(t) { continue }
+            let on = t == a.tab
+            v.indexed(i) { v =>
+                v.row_keyed("tab", height: .fixed(1), padding: .x(1), background: if on { th.selected } else { th.sunken }) { v =>
+                    v.text("${i + 1} ${t.title()}", height: .fixed(1), bold: on, foreground: if on { th.accent.foreground } else { th.quiet.foreground })
+                    let mark = badge(a, t)
+                    if !mark.is_empty() { v.text(" $mark", height: .fixed(1), foreground: if mark.starts_with("✕") { th.danger.foreground } else { th.ok.foreground }) }
+                }
+                v.on_click(.Go(t))
+            }
+        }
+        v.text("", width: .Fill, height: .fixed(1))
+        v.text(right, height: .fixed(1), foreground: th.quiet.foreground)
+    }
+}
+
 pub fn App.draw(mut a: App, mut v: tui.View<Msg>) {
     let th = v.theme()
     let cols = v.width()
@@ -486,11 +582,14 @@ pub fn App.draw(mut a: App, mut v: tui.View<Msg>) {
     a.log_rows = rows.to_u64().saturating_sub(4)
     let live = a.live_count()
     v.col(width: .Fill, height: .Fill) { v =>
-        tui.kit.status_bar(mut v, "top", "devdeck", "${a.source}  $live/${a.procs.len()} 稼働中")
-        v.row(width: .Fill, height: .Fill) { v =>
-            draw_list(mut a, mut v, list_width(cols))
-            v.divider(axis: .Vertical, foreground: th.border)
-            draw_log(a, mut v)
+        draw_top(a, mut v, "${a.source}  $live/${a.procs.len()} 稼働中")
+        match a.tab {
+            .Procs => v.row(width: .Fill, height: .Fill) { v =>
+                draw_list(mut a, mut v, list_width(cols))
+                v.divider(axis: .Vertical, foreground: th.border)
+                draw_log(a, mut v)
+            },
+            .Tests => a.tests.draw(mut v),
         }
         draw_bottom(mut a, mut v)
     }

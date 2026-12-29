@@ -36,8 +36,14 @@ ready = { exit = true }
 
 [log]
 log_dir = "logs"
+
+[test]
+dir = "gosrc"
 TOML
-mkdir "$dir/src"
+mkdir "$dir/src" "$dir/gosrc"
+printf 'module example.com/smoke\n\ngo 1.21\n' >"$dir/gosrc/go.mod"
+go_test() { printf 'package smoke\n\nimport "testing"\n\nfunc TestSmoke(t *testing.T) { t.%s("smoke-output") }\n' "$1" >"$dir/gosrc/a_test.go"; }
+go_test Error
 
 fail() {
     echo "失敗: $1" >&2
@@ -45,12 +51,12 @@ fail() {
     exit 1
 }
 
-# 画面に $1 が出るまで待つ。
+# 画面に $1 が出るまで待つ。$2 は待つ回数（1回 0.1 秒）。
 expect() {
     i=0
     while ! tmux capture-pane -pt "$session" | grep -qF -- "$1"; do
         i=$((i + 1))
-        [ "$i" -lt 100 ] || fail "「$1」が表示されない"
+        [ "$i" -lt "${2:-100}" ] || fail "「$1」が表示されない"
         sleep 0.1
     done
 }
@@ -84,8 +90,17 @@ expect "ファイルが変わったため再起動します"
 expect ":47123"
 grep -q "step-done" "$dir/logs/step.log" || fail "ログがファイルに書かれていない"
 
+# Go のテスト。保存すると、そのパッケージのテストが動く。
+tmux send-keys -t "$session" 2
+expect "まだ実行していません"
+tmux send-keys -t "$session" a
+expect "失敗 1" 900
+expect "smoke-output"
+go_test Log
+expect "成功 1  失敗 0" 900
+
 # stubborn は SIGTERM を無視するので、強制終了まで進む。
 tmux send-keys -t "$session" q
 expect "EXIT=0"
 [ "$(left)" = 0 ] || fail "終了した後に子プロセスが残っている"
-echo "ok: 起動順、画面の表示、停止、再起動、検索、監視、後始末"
+echo "ok: 起動順、画面の表示、停止、再起動、検索、監視、Go のテスト、後始末"

@@ -1,0 +1,361 @@
+/// `go test -json` の読み取りと、テスト結果の木。
+namespace devdeck
+
+/// `go test -json` の1行。
+@derive(std.Json)
+pub struct GoEvent {
+    @std.Json(rename: "Action") pub action: str,
+    @std.Json(rename: "Package") pub pkg: str = "",
+    @std.Json(rename: "Test") pub name: str = "",
+    @std.Json(rename: "Output") pub output: str = "",
+    /// 秒。
+    @std.Json(rename: "Elapsed") pub elapsed: f64 = 0.0,
+    @std.Json(rename: "FailedBuild") pub failed_build: str = "",
+    @std.Json(rename: "ImportPath") pub import_path: str = "",
+}
+
+/// 1行を読む。JSONでない行は `.None`。
+pub fn parse_go_event(line: str) -> Option<GoEvent> {
+    if !line.starts_with("{") { return .None }
+    try { .Some(std.json.decode<GoEvent>(line)?) } catch { std.json.Bad { .. } => .None }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TestState {
+    /// まだ結果がない。
+    Unknown,
+    Running,
+    Pass,
+    Fail,
+    Skip,
+    /// コンパイルできなかった。
+    BuildFail,
+}
+
+pub struct TestNode {
+    pub pkg: str,
+    /// テスト名。パッケージなら空。
+    pub name: str,
+    /// 木に出す名前。
+    pub label: str,
+    pub depth: u64,
+    pub parent: Option<u64>,
+    pub children: Vec<u64> = [],
+    /// `go test` が知らせた状態。
+    pub own: TestState = .Unknown,
+    /// 子の結果を合わせた状態。
+    pub state: TestState = .Unknown,
+    pub elapsed_ms: u64 = 0,
+    pub output: LogBuf,
+    /// 手で開閉したときだけ入る。
+    pub open: Option<bool> = .None,
+    /// 最後に出た結果が失敗か。
+    pub was_bad: bool = false,
+    /// 前回の結果。今回も出てこなければ、なくなったテストとして隠す。
+    pub stale: bool = false,
+    pub gone: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub struct TestCount {
+    pub passed: u64 = 0,
+    pub failed: u64 = 0,
+    pub skipped: u64 = 0,
+    pub broken: u64 = 0,
+}
+
+pub struct TestTree {
+    pub nodes: Vec<TestNode>,
+    priv index: std.Map<str, u64>,
+    /// ビルドの出力。`ImportPath` ごと。
+    priv builds: std.Map<str, str>,
+    pub count: TestCount = TestCount {},
+    /// 選んだテストだけの実行か。その場合、対象でないテストは前の結果を残す。
+    pub partial: bool = false,
+    /// どのパッケージにも属さない失敗の説明。
+    pub trouble: str = "",
+}
+
+pub fn TestTree.new() -> TestTree {
+    TestTree { nodes: [], index: std.Map.new<str, u64>(), builds: std.Map.new<str, str>() }
+}
+
+priv fn key_of(pkg: str, name: str) -> str { "$pkg\n$name" }
+
+/// 節を探し、なければ親ごと作る。親は必ず子より前の番号になる。
+priv fn node_for(mut t: TestTree, pkg: str, name: str) -> u64 {
+    let key = key_of(pkg, name)
+    if t.index.lookup(key) is .Some(i) { return i }
+    let parent: Option<u64> = .None
+    let label = pkg.clone()
+    let depth: u64 = 0
+    if !name.is_empty() {
+        let cut = name.rfind("/") ?? std.u64.MAX
+        let up = if cut == std.u64.MAX { "" } else { name[0..cut].clone() }
+        label = if cut == std.u64.MAX { name.clone() } else { name[cut + 1..name.len()].clone() }
+        let p = node_for(mut t, pkg, up)
+        depth = t.nodes[p].depth + 1
+        parent = .Some(p)
+    }
+    let i = t.nodes.len()
+    t.nodes.push(TestNode { pkg: pkg.clone(), name: name.clone(), label, depth, parent, output: LogBuf.new() })
+    if parent is .Some(p) { t.nodes[p].children.push(i) }
+    t.index.insert(key, i)
+    i
+}
+
+/// `i` より下の節に `f` を行う。
+priv fn below(mut t: TestTree, i: u64, f: (mut TestNode) -> ()) {
+    let todo = t.nodes[i].children.clone()
+    while !todo.is_empty() {
+        let c = todo.pop() catch { std.NotFound { .. } => return }
+        f(mut t.nodes[c])
+        for d in t.nodes[c].children { todo.push(d) }
+    }
+}
+
+priv fn restart_node(mut t: TestTree, i: u64) {
+    t.nodes[i].output = LogBuf.new()
+    t.nodes[i].own = .Running
+    t.nodes[i].elapsed_ms = 0
+    t.nodes[i].stale = false
+    t.nodes[i].gone = false
+}
+
+/// `example.com/x [example.com/x.name]` から後ろを落とす。
+priv fn import_name(path: str) -> str { path[0..path.find(" [") ?? path.len()].clone() }
+
+/// 実行を始める。`targets` が空でなければ、そこに書いたものだけの実行。
+pub fn TestTree.begin(mut t: TestTree, targets: Vec<TestTarget>) {
+    t.partial = !targets.is_empty()
+    t.trouble = ""
+    t.builds.clear()
+    // 今回も出てこなければ、終わったときに隠す。
+    for g in targets {
+        for i in 0..t.nodes.len() {
+            if t.nodes[i].pkg != g.pkg || t.nodes[i].name.is_empty() { continue }
+            if g.tests.is_empty() || g.tests.contains(t.nodes[i].name) { t.nodes[i].stale = true }
+        }
+    }
+}
+
+pub fn TestTree.apply(mut t: TestTree, e: GoEvent) {
+    match e.action {
+        "build-output" => {
+            let name = import_name(e.import_path)
+            let text = t.builds.lookup(name) ?? ""
+            text.push(e.output)
+            t.builds.insert(name, text)
+        }
+        "start" => {
+            let i = node_for(mut t, e.pkg, "")
+            restart_node(mut t, i)
+            // 一部だけの実行では、動いたテストだけが "run" で消される。
+            if !t.partial { below(mut t, i) { mut n => n.stale = true } }
+        }
+        "run" => {
+            // 1.19 より前の go は "start" を出さない。
+            let p = node_for(mut t, e.pkg, "")
+            if t.nodes[p].own != TestState.Running { restart_node(mut t, p) }
+            let i = node_for(mut t, e.pkg, e.name)
+            restart_node(mut t, i)
+            below(mut t, i) { mut n => n.stale = true }
+            // 名前の / で作っただけの途中の節には、それ自身の "run" が届かない。
+            let up = t.nodes[i].parent
+            while up is .Some(q) {
+                t.nodes[q].stale = false
+                t.nodes[q].gone = false
+                up = t.nodes[q].parent
+            }
+        }
+        "output" => {
+            let i = node_for(mut t, e.pkg, e.name)
+            // 進み具合だけの行は、結果を読むときには要らない。
+            let progress = e.output.starts_with("=== RUN") || e.output.starts_with("=== PAUSE") || e.output.starts_with("=== CONT") || e.output.starts_with("=== NAME")
+            if !progress { t.nodes[i].output.push(std.bytes.of_str(e.output)) }
+        }
+        "pass" | "fail" | "skip" => {
+            let i = node_for(mut t, e.pkg, e.name)
+            t.nodes[i].elapsed_ms = std.num.max<f64>(e.elapsed * 1000.0, 0.0).to_u64()
+            t.nodes[i].own = match e.action { "pass" => TestState.Pass, "fail" => TestState.Fail, _ => TestState.Skip }
+            below(mut t, i) { mut n => if n.stale { n.gone = true } }
+            if e.name.is_empty() && e.action == "fail" { finish_build(mut t, i, e.failed_build) }
+        }
+        _ => {}
+    }
+}
+
+/// ビルドの失敗なら、その出力を付ける。
+priv fn finish_build(mut t: TestTree, i: u64, failed_build: str) {
+    let text = plain_log(t.nodes[i].output)
+    if failed_build.is_empty() && !text.contains("[build failed]") && !text.contains("[setup failed]") { return }
+    t.nodes[i].own = .BuildFail
+    // 前に通ったときの結果は、今のコードのものではない。
+    below(mut t, i) { mut n => n.gone = true }
+    let from = import_name(if failed_build.is_empty() { t.nodes[i].pkg } else { failed_build })
+    if t.builds.lookup(from) is .Some(b) {
+        let out = LogBuf.new()
+        out.push(std.bytes.of_str(b))
+        out.push(std.bytes.of_str(text))
+        t.nodes[i].output = move out
+    }
+}
+
+/// 標準エラーに出たビルドの失敗を取り込む。1.24 より前の go は、JSONではなくここに出す。
+pub fn TestTree.apply_stderr(mut t: TestTree, text: str) {
+    let name = ""
+    for line in std.text.lines(text) {
+        if line.starts_with("# ") { name = import_name(line[2..line.len()]); continue }
+        if name.is_empty() { continue }
+        let sofar = t.builds.lookup(name) ?? ""
+        sofar.push("$line\n")
+        t.builds.insert(name.clone(), sofar)
+    }
+    for i in 0..t.nodes.len() {
+        if t.nodes[i].own == TestState.BuildFail && t.nodes[i].name.is_empty() && t.builds.lookup(t.nodes[i].pkg) is .Some(b)
+            && !plain_log(t.nodes[i].output).contains(b) {
+            t.nodes[i].output.push(std.bytes.of_str(b))
+        }
+    }
+}
+
+/// 実行が終わった。終わりが届いていない節を片付ける。
+pub fn TestTree.end(mut t: TestTree, finished: bool) {
+    for i in 0..t.nodes.len() {
+        if t.nodes[i].own == TestState.Running {
+            // パニックや os.Exit の後は、途中のテストの終わりが届かない。
+            t.nodes[i].own = if finished { TestState.Fail } else { TestState.Unknown }
+        }
+    }
+    t.settle()
+}
+
+pub fn plain_log(b: LogBuf) -> str {
+    let out = ""
+    for n in b.first()..b.end() { out.push(plain_text(b.line(n))); out.push("\n") }
+    out
+}
+
+/// 子の結果を親にまとめ、件数を数え直す。
+pub fn TestTree.settle(mut t: TestTree) {
+    let c = TestCount {}
+    for k in 0..t.nodes.len() {
+        // 子は親より後ろにあるので、後ろから見れば子が先に決まる。
+        let i = t.nodes.len() - 1 - k
+        if t.nodes[i].gone { continue }
+        let live: u64 = 0
+        let failed = false
+        let running = false
+        let passed = false
+        for d in t.nodes[i].children {
+            let n = t.nodes[d].state
+            if t.nodes[d].gone { continue }
+            live += 1
+            if n == TestState.Fail || n == TestState.BuildFail { failed = true }
+            if n == TestState.Running { running = true }
+            if n == TestState.Pass { passed = true }
+        }
+        let own = t.nodes[i].own
+        t.nodes[i].state = if own == TestState.BuildFail || own == TestState.Running {
+            own
+        } else if failed {
+            TestState.Fail
+        } else if own == TestState.Unknown {
+            if running { TestState.Running } else if passed { TestState.Pass } else { own }
+        } else {
+            own
+        }
+        let state = t.nodes[i].state
+        // 実行中に枝が閉じないよう、結果が出るまでは前の開閉を保つ。
+        if state != TestState.Running && state != TestState.Unknown { t.nodes[i].was_bad = is_bad(state) }
+        if state == TestState.BuildFail { c.broken += 1; continue }
+        // 数えるのは一番下のテストだけ。ただし、子が通っていて自分だけが失敗したときは数える。
+        if live > 0 && (own != TestState.Fail || failed) { continue }
+        if t.nodes[i].name.is_empty() && state != TestState.Fail { continue }
+        match state {
+            .Pass => { c.passed += 1 }
+            .Fail => { c.failed += 1 }
+            .Skip => { c.skipped += 1 }
+            _ => {}
+        }
+    }
+    t.count = c
+}
+
+/// 失敗している枝か。自動で開くかどうかに使う。
+pub fn is_bad(s: TestState) -> bool { s == TestState.Fail || s == TestState.BuildFail }
+
+pub fn TestTree.is_open(t: TestTree, i: u64) -> bool {
+    t.nodes[i].open ?? t.nodes[i].was_bad
+}
+
+/// 画面に出す節を、上から順に並べる。パッケージは名前順。
+pub fn TestTree.visible(t: TestTree) -> Vec<u64> {
+    let tops: Vec<(str, u64)> = []
+    for i in 0..t.nodes.len() {
+        if t.nodes[i].depth == 0 && !t.nodes[i].gone { tops.push((t.nodes[i].pkg.clone(), i)) }
+    }
+    tops.sort()
+    let out: Vec<u64> = []
+    let todo: Vec<u64> = []
+    for k in 0..tops.len() { todo.push(tops[tops.len() - 1 - k].1) }
+    while !todo.is_empty() {
+        let i = todo.pop() catch { std.NotFound { .. } => return out }
+        out.push(i)
+        if !t.is_open(i) { continue }
+        let n = t.nodes[i].children.len()
+        for k in 0..n {
+            let c = t.nodes[i].children[n - 1 - k]
+            if !t.nodes[c].gone { todo.push(c) }
+        }
+    }
+    out
+}
+
+/// 1回の `go test` の対象。
+@derive(Eq, Show)
+pub struct TestTarget {
+    pub pkg: str,
+    /// 実行するテスト。空ならパッケージ全体。
+    pub tests: Vec<str> = [],
+}
+
+/// 正規表現の記号を打ち消す。
+pub fn quote_regex(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        let ch = std.text.from_scalar(c)
+        if "\\.+*?()|[]{}^$".contains(ch) { out.push("\\") }
+        out.push(ch)
+    }
+    out
+}
+
+/// `-run` に渡す式。空なら全体。
+pub fn run_pattern(tests: Vec<str>) -> str {
+    if tests.is_empty() { return "" }
+    let out = "^("
+    for i in 0..tests.len() {
+        if i > 0 { out.push("|") }
+        out.push(quote_regex(tests[i]))
+    }
+    out.push(")$")
+    out
+}
+
+/// 失敗したテストをパッケージごとにまとめる。サブテストの失敗は、一番上のテストごと対象にする。
+pub fn TestTree.failed_targets(t: TestTree) -> Vec<TestTarget> {
+    let out: Vec<TestTarget> = []
+    for i in 0..t.nodes.len() {
+        let p = t.nodes[i]
+        if p.gone || p.depth != 0 || !is_bad(p.state) { continue }
+        let tests: Vec<str> = []
+        for c in p.children {
+            if !t.nodes[c].gone && is_bad(t.nodes[c].state) { tests.push(t.nodes[c].name.clone()) }
+        }
+        // ビルドや初期化の失敗では、失敗したテストがない。
+        if p.state == TestState.BuildFail { tests.clear() }
+        out.push(TestTarget { pkg: p.pkg.clone(), tests })
+    }
+    out
+}

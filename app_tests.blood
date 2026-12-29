@@ -230,6 +230,8 @@ test "every key belongs to one action" {
     let defs = act_defs()
     for i in 0..defs.len() {
         for j in i + 1..defs.len() {
+            // 別々のタブだけで使うなら、同じキーでもよい。
+            if defs[i].tab is .Some(x) && defs[j].tab is .Some(y) && x != y { continue }
             for c in defs[i].chords { for d in defs[j].chords { assert c.code != d.code || c.mods != d.mods } }
         }
     }
