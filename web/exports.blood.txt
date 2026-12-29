@@ -1,0 +1,54 @@
+/// ブラウザから呼ぶ入口。`scripts/build-player.sh` が、ほかのソースと一緒に wasm にする。
+/// devdeck 本体には入れないので、拡張子を変えてある。
+///
+/// 状態は `std.hot` の箱に置き、番号で受け渡す。文字列は長さを返し、中身は `devdeck_copy` で渡す。
+namespace devdeck
+
+priv struct Web { player: Player, answer: Vec<u8> }
+
+priv fn with_web(h: u64, f: (mut Web) -> str) -> u32 {
+    let held = std.hot.try_box_take<Web>(h)
+    if move held is .Some(w) {
+        let text = f(mut w)
+        w.answer = std.bytes.of_str(text)
+        let n = w.answer.len().to_u32()
+        let _ = std.hot.try_box_put<Web>(h, move w)
+        return n
+    }
+    0
+}
+
+/// 読めなければ 0。
+@export("devdeck_open")
+pub fn devdeck_open(raw: [u8]) -> u64 {
+    let player = Player.open(raw) catch { std.Malformed { .. } => return 0 }
+    match std.hot.try_box_new<Web>(Web { player: move player, answer: [] }) { .Ok(h) => h, .Err(_) => 0 }
+}
+
+@export("devdeck_about")
+pub fn devdeck_about(h: u64) -> u32 { with_web(h) { mut w => std.json.encode(w.player.opened()) } }
+
+@export("devdeck_draw")
+pub fn devdeck_draw(h: u64, cols: u32, rows: u32) -> u32 {
+    with_web(h) { mut w => std.json.encode(w.player.draw(cols.to_u16(), rows.to_u16())) }
+}
+
+@export("devdeck_seek")
+pub fn devdeck_seek(h: u64, n: u32) -> u32 { with_web(h) { mut w => w.player.seek(n.to_u64()); "" } }
+
+@export("devdeck_key")
+pub fn devdeck_key(h: u64, code: u32, mods: u32) -> u32 { with_web(h) { mut w => w.player.key(code, mods.to_u8()); "" } }
+
+@export("devdeck_click")
+pub fn devdeck_click(h: u64, col: u32, row: u32, cols: u32, rows: u32) -> u32 {
+    with_web(h) { mut w => w.player.click(col.to_u16(), row.to_u16(), cols.to_u16(), rows.to_u16()); "" }
+}
+
+@export("devdeck_copy")
+pub fn devdeck_copy(h: u64, mut out: [u8]) {
+    let held = std.hot.try_box_take<Web>(h)
+    if move held is .Some(w) {
+        for i in 0..std.num.min<u64>(out.len(), w.answer.len()) { out[i] = w.answer[i] }
+        let _ = std.hot.try_box_put<Web>(h, move w)
+    }
+}
