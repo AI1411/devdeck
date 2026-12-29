@@ -21,7 +21,9 @@
 | ファイル | 役割 |
 | --- | --- |
 | `config.blood` | 設定の読み込みと検証 |
-| `supervisor.blood` | 起動、停止、後始末、出力の読み取り |
+| `core.blood` | 起動の順番、停止、再起動、準備完了の判断。`needs` を持たない |
+| `supervisor.blood` | `core` が決めたことの実行、後始末、出力の読み取り |
+| `plan.blood` / `check.blood` | 起動の予行演習 / 設定の検査 |
 | `logbuf.blood` | 制御列の解釈とログの保持 |
 | `probe.blood` | 準備完了の確認（ポート、HTTP、コマンド） |
 | `filewatch.blood` | ファイルの監視と除外の判定 |
