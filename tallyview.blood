@@ -1,0 +1,66 @@
+/// 集計のタブ。プラグインの `view()` が返した行と、止まったプラグインの理由を出す。
+namespace devdeck
+
+@derive(std.Json)
+pub enum TallyMsg {
+    Lines { nth: u64, lines: Vec<str> },
+    /// 止めた理由。以後、このプラグインは動かない。
+    Broken { nth: u64, why: str },
+}
+
+/// 1つのプラグインの分。
+pub struct Tally { pub name: str, pub lines: Vec<str> = [], pub broken: str = "" }
+
+pub struct TallyView { pub items: Vec<Tally>, priv at: Pos = Pos { top: 0, follow: false } }
+
+pub fn TallyView.new(names: Vec<str>) -> TallyView {
+    let items: Vec<Tally> = []
+    for n in names { items.push(Tally { name: n.clone() }) }
+    TallyView { items }
+}
+
+pub fn TallyView.names(t: TallyView) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in t.items { out.push(i.name.clone()) }
+    out
+}
+
+pub fn TallyView.apply(mut t: TallyView, move msg: TallyMsg) {
+    match move msg {
+        .Lines { nth, lines } => { if nth < t.items.len() { t.items[nth].lines = lines } }
+        .Broken { nth, why } => { if nth < t.items.len() { t.items[nth].broken = why } }
+    }
+}
+
+pub fn TallyView.badge(t: TallyView) -> str {
+    let n: u64 = 0
+    for i in t.items { if !i.broken.is_empty() { n += 1 } }
+    if n > 0 { "✕$n" } else { "" }
+}
+
+/// 全部の行。2つ目の値は、止まった理由の行か。
+priv fn TallyView.all_lines(t: TallyView) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    for i in t.items {
+        if !out.is_empty() { out.push((" ", false)) }
+        out.push(("── ${i.name}", false))
+        if !i.broken.is_empty() { out.push(("止めました: ${i.broken}", true)) }
+        if i.broken.is_empty() && i.lines.is_empty() { out.push(("まだ何もありません", false)) }
+        for l in i.lines { out.push((if l.is_empty() { " " } else { l.clone() }, false)) }
+    }
+    out
+}
+
+pub fn TallyView.scroll(mut t: TallyView, delta: i64, rows: u64) { t.at = scroll_pos(t.at, delta, 0, t.all_lines().len(), rows) }
+
+pub fn TallyView.draw(t: TallyView, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let rows = v.height().to_u64().saturating_sub(2)
+    let lines = t.all_lines()
+    let top = pos_top(t.at, 0, lines.len(), rows)
+    v.col_keyed("tally", width: .Fill, height: .Fill, clip: true, padding: .x(1)) { v =>
+        for k in top..std.num.min<u64>(top + rows, lines.len()) {
+            v.text(lines[k].0, width: .Fill, height: .fixed(1), foreground: if lines[k].1 { th.danger.foreground } else { th.text.foreground })
+        }
+    }
+}

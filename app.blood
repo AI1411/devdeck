@@ -27,6 +27,7 @@ pub struct App {
     pub tests: TestsView,
     pub hooks: HooksView,
     pub db: DbView,
+    pub tally: TallyView,
     pub source: str,
     pub procs: Vec<ProcView>,
     pub selected: u64 = 0,
@@ -65,7 +66,7 @@ pub fn App.new(source: str, specs: Vec<ProcSpec>) -> App {
     for s in specs { procs.push(ProcView.new(s.name, s.command)) }
     App {
         source: source.clone(), procs: move procs, sent_size: (0, 0), defs: act_defs(),
-        search: tui.TextInputState.single_line(), palette: Palette.new([]), tests: TestsView.new(""), hooks: HooksView.new(.None), db: DbView { env: "" },
+        search: tui.TextInputState.single_line(), palette: Palette.new([]), tests: TestsView.new(""), hooks: HooksView.new(.None), db: DbView { env: "" }, tally: TallyView.new([]),
     }
 }
 
@@ -169,6 +170,7 @@ pub fn App.apply(mut a: App, move msg: Msg) -> tui.Action {
         .Hook(m) => { let seen = a.tab == Tab.Hooks; a.hooks.apply(move m, seen) }
         .PickHook(id) => a.hooks.pick(id),
         .Db(m) => a.db.apply(move m),
+        .Tally(m) => a.tally.apply(move m),
         .PickDb { pid, in_locks } => a.db.pick(pid, in_locks),
     }
     .Redraw
@@ -181,6 +183,7 @@ pub fn App.has(a: App, tab: Tab) -> bool {
         .Tests => !a.tests.dir.is_empty(),
         .Hooks => a.hooks.port != 0,
         .Db => !a.db.env.is_empty(),
+        .Tally => !a.tally.items.is_empty(),
     }
 }
 
@@ -213,6 +216,7 @@ pub fn App.scroll(mut a: App, delta: i64) {
         .Tests => a.tests.scroll(delta, a.log_rows),
         .Hooks => a.hooks.scroll(delta, a.log_rows),
         .Db => a.db.scroll(delta, a.log_rows),
+        .Tally => a.tally.scroll(delta, a.log_rows),
     }
 }
 
@@ -224,6 +228,7 @@ priv fn App.step(mut a: App, down: bool) {
         .Tests => a.tests.move_by(down),
         .Hooks => a.hooks.move_by(down),
         .Db => a.db.move_by(down),
+        .Tally => a.scroll(if down { 1 } else { -1 }),
     }
 }
 
@@ -606,6 +611,12 @@ priv fn draw_bottom(mut a: App, mut v: tui.View<Msg>) {
             tui.kit.KeyHint { key: "?", label: "キー操作" },
             tui.kit.KeyHint { key: "q", label: "終了" },
         ])
+    } else if a.tab == Tab.Tally {
+        tui.kit.key_hints(mut v, "hints", [
+            tui.kit.KeyHint { key: "j/k", label: "送る" },
+            tui.kit.KeyHint { key: "?", label: "キー操作" },
+            tui.kit.KeyHint { key: "q", label: "終了" },
+        ])
     } else if a.tab == Tab.Hooks {
         tui.kit.key_hints(mut v, "hints", [
             tui.kit.KeyHint { key: "r", label: "再送" },
@@ -648,6 +659,7 @@ priv fn badge(a: App, tab: Tab) -> str {
         .Tests => a.tests.badge(),
         .Hooks => a.hooks.badge(),
         .Db => a.db.badge(),
+        .Tally => a.tally.badge(),
     }
 }
 
@@ -693,6 +705,7 @@ pub fn App.draw(mut a: App, mut v: tui.View<Msg>) {
             .Tests => a.tests.draw(mut v),
             .Hooks => a.hooks.draw(mut v),
             .Db => a.db.draw(mut v, a.now),
+            .Tally => a.tally.draw(mut v),
         }
         draw_bottom(mut a, mut v)
     }

@@ -64,6 +64,8 @@ pub struct Config {
     pub db_env: Option<str> = .None,
     /// `devdeck mcp` からの問い合わせに答えるか。
     pub mcp: bool = false,
+    /// Lua のプラグインのファイル。書かれた順に使う。
+    pub plugins: Vec<str> = [],
 }
 
 @derive(Show)
@@ -377,6 +379,21 @@ priv fn parse_log(v: toml.Value, base_dir: str) -> str fails { ConfigError } {
     std.path.join(base_dir, dir)
 }
 
+priv fn parse_plugin(v: toml.Value, at: str, base_dir: str) -> str fails { ConfigError } {
+    let file = ""
+    match v {
+        .Table(entries) => {
+            for e in entries {
+                if e.key != "file" { fail bad("$at.${e.key} は知らない項目です（使えるのは file）") }
+                file = want_str(e.value, "$at.file")?
+            }
+        }
+        _ => fail bad("plugin は [[plugin]] の形で書いてください"),
+    }
+    if file.is_empty() { fail bad("$at に file がありません") }
+    std.path.join(base_dir, file)
+}
+
 /// `text` を検証して読み込む。プロセスは書かれた順。
 pub fn parse_config(text: str, base_dir: str) -> Config fails { ConfigError } {
     let doc = toml.parse(text) catch {
@@ -406,6 +423,12 @@ pub fn parse_config(text: str, base_dir: str) -> Config fails { ConfigError } {
                     "webhook" => { cfg.webhook = .Some(parse_webhook(e.value)?) }
                     "db" => { cfg.db_env = .Some(parse_db(e.value)?) }
                     "test" => { cfg.test_dir = .Some(parse_test(e.value, base_dir)?) }
+                    "plugin" => {
+                        match e.value {
+                            .Array(items) => { for i in 0..items.len() { cfg.plugins.push(parse_plugin(items[i], "plugin[${i + 1}]", base_dir)?) } }
+                            _ => fail bad("plugin は [[plugin]] の形で書いてください"),
+                        }
+                    }
                     "mcp" => {
                         match e.value {
                             .Table(entries) => { if entries.len() > 0 { fail bad("mcp.${entries[0].key} は知らない項目です。[mcp] の中には何も書きません") } }
@@ -413,7 +436,7 @@ pub fn parse_config(text: str, base_dir: str) -> Config fails { ConfigError } {
                         }
                         cfg.mcp = true
                     }
-                    _ => fail bad("${e.key} は知らない項目です（使えるのは [[process]], [log], [test], [webhook], [db], [mcp]）"),
+                    _ => fail bad("${e.key} は知らない項目です（使えるのは [[process]], [log], [test], [webhook], [db], [mcp], [[plugin]]）"),
                 }
             }
         }
