@@ -229,6 +229,7 @@ pub fn App.can(a: App, act: Act) -> bool {
         .Down | .Up => a.tab != Tab.Procs || a.procs.len() > 1,
         .Go(tab) => tab != a.tab && a.has(tab),
         .Replay => !a.hooks.sel.is_empty() && !a.hooks.forward.is_empty(),
+        .Hunt => a.tests.hunting() || a.tests.hunt_target() is .Some(_),
         .TestFailed => a.tests.tree.count.failed + a.tests.tree.count.broken > 0,
         .StopAll => { for q in a.procs { if can_stop(q.phase) { return true } }; false }
         .StartAll => { for q in a.procs { if !can_stop(q.phase) { return true } }; false }
@@ -271,6 +272,7 @@ pub fn App.run_act(mut a: App, act: Act, cmds: std.sync.Channel<Cmd>) {
         .Up => a.step(false),
         .Go(tab) => { a.tab = tab }
         .TestAll => a.asks.push(.Test(.All)),
+        .Hunt => { if a.tests.hunting() { a.asks.push(.Test(.StopHunt)) } else if a.tests.hunt_target() is .Some(t) { a.tests.out_at = Pos { top: 0, follow: false }; a.asks.push(.Test(.Hunt(t))) } }
         .TestFailed => a.asks.push(.Test(.Failed(a.tests.tree.failed_targets()))),
         .Replay => a.asks.push(.Replay(a.hooks.sel.clone())),
         .Reveal => a.hooks.toggle_reveal(),

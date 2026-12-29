@@ -1,0 +1,96 @@
+/// 不安定なテスト探しを、本物の `go test` で確かめる。
+namespace devdeck
+
+priv fn until_hunt_end(mut v: TestsView, inbox: std.sync.Channel<Msg>) -> bool {
+    for _ in 0..2000 {
+        let m = inbox.recv_timeout(20_000_000_000) catch { std.sync.RecvTimeoutError.Closed | std.sync.RecvTimeoutError.Timeout => return false }
+        if m is .Test(t) { v.apply(t.clone()) }
+        if v.hunt is .Some(h) && h.end is .Some(_) { return true }
+    }
+    false
+}
+
+test "finds a test that fails only sometimes and stops when told" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys } {
+        in_temp("hunt") { dir =>
+            put_file("$dir/go.mod", "module example.com/shop\n\ngo 1.21\n")?
+            // 7回目だけ失敗する。回数は、パッケージのフォルダに作るファイルで数える。
+            let flaky = """
+            package flaky
+
+            import ("fmt"; "os"; "testing"; "time")
+
+            func TestF(t *testing.T) {
+              t.Run("a b", func(t *testing.T) {
+                for i := 1; ; i++ {
+                  f, err := os.OpenFile(fmt.Sprintf("run-%d", i), os.O_CREATE|os.O_EXCL, 0o600)
+                  if err == nil { f.Close(); if i == 7 { t.Fatal("七回目") }; return }
+                }
+              })
+            }
+            func TestStable(t *testing.T) {}
+            func TestSlow(t *testing.T) { time.Sleep(time.Second) }
+            """
+            put_file("$dir/flaky/a_test.go", flaky)?
+            let wake = terminal.WakeChannel.open()
+            defer terminal.WakeChannel.close(move wake)
+            let ui = wake.waker()
+            let cmds = std.sync.Channel.new<TestCmd>(0)
+            defer std.sync.Channel.release(move cmds)
+            let inbox = std.sync.Channel.new<Msg>(0)
+            defer std.sync.Channel.release(move inbox)
+            let v = TestsView.new(dir)
+            let pkg = "example.com/shop/flaky"
+            scope {
+                let t = fork { test_worker(dir, dir, cmds, inbox, ui) }
+                let _ = cmds.send(.Hunt(TestTarget { pkg: pkg.clone(), tests: ["TestF/a_b"].to_vec() }))
+                let first = until_hunt_end(mut v, inbox)
+                let found = v.hunt.clone()
+                let _ = cmds.send(.Hunt(TestTarget { pkg: pkg.clone(), tests: ["TestStable"].to_vec() }))
+                let second = until_hunt_end(mut v, inbox)
+                let clean = v.hunt.clone()
+                let _ = cmds.send(.Hunt(TestTarget { pkg: pkg.clone(), tests: ["TestSlow"].to_vec() }))
+                // 1回終わるのを待ってからやめる。
+                for _ in 0..100 {
+                    let m = inbox.recv_timeout(20_000_000_000) catch { std.sync.RecvTimeoutError.Closed | std.sync.RecvTimeoutError.Timeout => break }
+                    if m is .Test(.Hunt(.Done(_))) { break }
+                }
+                let _ = cmds.send(.StopHunt)
+                let third = until_hunt_end(mut v, inbox)
+                std.sync.Channel.close(cmds)
+                t.join_ok()
+                assert first && second && third
+                assert found is .Some(h) && h.end is .Some(.Failed { command, output, .. }) && output.contains("七回目")
+                    && command == "go test -count=200 -failfast -run '^TestF$/^a_b$' example.com/shop/flaky"
+                assert clean is .Some(h) && h.done == HUNT_RUNS && h.end is .Some(.Clean)
+            }
+        }?
+    }
+}
+
+test "shows progress and the first failure above the usual output" {
+    let a = sample_app(1)
+    a.tests = TestsView.new("/go")
+    a.tab = .Tests
+    let _ = a.apply(.Test(.Begin { label: "all", targets: [] }))
+    let _ = a.apply(.Test(.Events([
+        GoEvent { action: "run", pkg: "x", name: "TestA" }, GoEvent { action: "output", pkg: "x", name: "TestA", output: "usual\n" },
+        GoEvent { action: "fail", pkg: "x", name: "TestA" }, GoEvent { action: "fail", pkg: "x" },
+    ])))
+    let _ = a.apply(.Test(.End { finished: true, trouble: "" }))
+    let cmds = std.sync.Channel.new<Cmd>(0)
+    defer std.sync.Channel.release(move cmds)
+    let _ = a.on_event(key('F'), b"", cmds)
+    assert a.asks.len() == 1 && a.asks[0] is .Test(.Hunt(t)) && t.tests == ["TestA"].to_vec()
+    a.asks.clear()
+    let _ = a.apply(.Test(.Hunt(.Begin { pkg: "x", name: "TestA", total: 200 })))
+    let _ = a.apply(.Test(.Hunt(.Done(12))))
+    let t = tui.TestApp.new<Msg>(120, 24)
+    t.draw { mut v => a.draw(mut v) }
+    assert t.contains("TestA  12/200 回")
+    let _ = a.on_event(key('F'), b"", cmds)
+    assert a.asks.len() == 1 && a.asks[0] is .Test(.StopHunt)
+    let _ = a.apply(.Test(.Hunt(.End { done: 13, end: .Failed { round: 9, command: "go test x", output: "boom\n" } })))
+    t.draw { mut v => a.draw(mut v) }
+    assert t.contains("9 回目に失敗しました") && t.contains("go test x") && t.contains("boom") && t.contains("usual")
+}

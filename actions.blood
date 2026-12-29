@@ -15,6 +15,7 @@ pub enum Act {
     Go(Tab),
     TestAll,
     TestFailed,
+    Hunt,
     Replay,
     Reveal,
     Open,
@@ -50,7 +51,7 @@ pub enum Act {
 /// 画面の外に働きかける操作か。巻き戻している間は使えない。
 pub fn Act.touches(a: Act) -> bool {
     match a {
-        .TestAll | .TestFailed | .Replay | .Toggle | .Restart | .StartAll | .StopAll | .RestartAll | .Save | .Clear => true,
+        .TestAll | .TestFailed | .Hunt | .Replay | .Toggle | .Restart | .StartAll | .StopAll | .RestartAll | .Save | .Clear => true,
         _ => false,
     }
 }
@@ -88,6 +89,7 @@ pub fn act_defs() -> Vec<ActDef> {
         def(.Up, "k ↑", "前の項目", [k('k'), k(terminal.KEY_UP)]),
         def_in(.Procs, .Toggle, "s", "起動 / 停止", [k('s')]),
         def_in(.Procs, .Restart, "r", "再起動", [k('r')]),
+        def_in(.Tests, .Hunt, "F", "選んだテストを繰り返し、ときどき失敗しないか確かめる / やめる", [k('F')]),
         def_in(.Procs, .StartAll, "S", "すべて起動", [k('S')]),
         def_in(.Procs, .StopAll, "X", "すべて停止", [k('X')]),
         def_in(.Procs, .RestartAll, "R", "すべて再起動", [k('R')]),

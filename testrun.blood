@@ -8,6 +8,9 @@ pub enum TestCmd {
     Files(Vec<str>),
     /// 失敗したテスト。
     Failed(Vec<TestTarget>),
+    /// ときどき失敗しないか、繰り返して確かめる。
+    Hunt(TestTarget),
+    StopHunt,
 }
 
 @derive(std.Json)
@@ -18,6 +21,7 @@ pub enum TestMsg {
     Stderr(str),
     /// `finished` が false なら、途中でやめた。
     End { finished: bool, trouble: str },
+    Hunt(HuntMsg),
 }
 
 /// これから動かすもの。
@@ -26,9 +30,10 @@ pub struct Plan {
     /// `./` で始まるパッケージのフォルダ。
     pub dirs: Vec<str> = [],
     pub targets: Vec<TestTarget> = [],
+    pub hunt: Option<TestTarget> = .None,
 }
 
-pub fn Plan.is_empty(p: Plan) -> bool { !p.all && p.dirs.is_empty() && p.targets.is_empty() }
+pub fn Plan.is_empty(p: Plan) -> bool { !p.all && p.dirs.is_empty() && p.targets.is_empty() && p.hunt is .None }
 
 /// `file` のあるパッケージを `./x` の形で返す。`.go` 以外は対象外。
 pub fn package_dir(root: str, file: str) -> Option<str> {
@@ -62,12 +67,14 @@ pub fn Plan.add(mut p: Plan, root: str, cmd: TestCmd) needs { std.sys.Fs } {
             }
         }
         .Failed(targets) => { for t in targets { if !p.targets.contains(t) { p.targets.push(t.clone()) } } }
+        .Hunt(t) => { p.hunt = .Some(t.clone()) }
+        .StopHunt => { p.hunt = .None }
     }
     if p.all { p.dirs.clear(); p.targets.clear() }
 }
 
 /// 1回の `go test` の終わり方。
-priv enum RunEnd {
+pub enum RunEnd {
     Done,
     /// 新しい指示が来たのでやめた。
     Changed(TestCmd),
@@ -158,10 +165,11 @@ priv fn base_args(root_args: [str]) -> Vec<str> {
 /// 予定を順に動かす。途中で新しい指示が来たら、終わっていない分と合わせてやり直す。
 pub fn test_worker(
     root: str,
+    tmp: str,
     cmds: std.sync.Channel<TestCmd>,
     out: std.sync.Channel<Msg>,
     waker: terminal.Waker,
-) needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys } {
+) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } {
     let none: Vec<TestTarget> = []
     while true {
         let first = cmds.recv() catch { std.sync.ChannelClosed { .. } => return }
@@ -174,6 +182,9 @@ pub fn test_worker(
                 let label = ""
                 for d in plan.dirs { if !label.is_empty() { label.push(" ") }; label.push(d) }
                 run_go(root, base_args(plan.dirs.view_of()), label, none, cmds, out, waker)
+            } else if plan.targets.is_empty() {
+                let t = std.mem.take(mut plan.hunt)
+                if t is .Some(t) { run_hunt(root, tmp, t, cmds, out, waker) } else { RunEnd.Done }
             } else {
                 let t = plan.targets[0].clone()
                 let one: Vec<TestTarget> = [t.clone()]
@@ -184,7 +195,7 @@ pub fn test_worker(
                 .Stop => return,
                 .Changed(next) => plan.add(root, next),
                 .Done => {
-                    if plan.all { plan.all = false } else if !plan.dirs.is_empty() { plan.dirs.clear() } else { plan.targets = plan.targets[1..plan.targets.len()].to_vec() }
+                    if plan.all { plan.all = false } else if !plan.dirs.is_empty() { plan.dirs.clear() } else if !plan.targets.is_empty() { plan.targets = plan.targets[1..plan.targets.len()].to_vec() }
                 }
             }
         }

@@ -215,7 +215,7 @@ test "runs go, reruns only failures and stops on a new command" {
             defer std.sync.Channel.release(move inbox)
             let v = TestsView.new(dir)
             scope {
-                let t = fork { test_worker(dir, cmds, inbox, ui) }
+                let t = fork { test_worker(dir, dir, cmds, inbox, ui) }
                 let _ = cmds.send(.All)
                 let first = until_end(mut v, inbox)
                 let one = v.tree.count
