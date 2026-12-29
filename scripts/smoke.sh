@@ -39,6 +39,10 @@ log_dir = "logs"
 
 [test]
 dir = "gosrc"
+
+[webhook]
+port = 47124
+forward = "http://127.0.0.1:47123"
 TOML
 mkdir "$dir/src" "$dir/gosrc"
 printf 'module example.com/smoke\n\ngo 1.21\n' >"$dir/gosrc/go.mod"
@@ -99,8 +103,21 @@ expect "smoke-output"
 go_test Log
 expect "成功 1  失敗 0" 900
 
+# Webhook の受信と再送。47123 の web は POST に 501 を返す。
+code=$(curl -s --noproxy 127.0.0.1 -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer smoke-secret' \
+    -H 'Content-Type: application/json' -d '{"hook":"届いた"}' http://127.0.0.1:47124/hooks/pay)
+[ "$code" = 200 ] || fail "Webhook の返事が $code"
+tmux send-keys -t "$session" 3
+expect "POST /hooks/pay"
+expect '"hook": "届いた"'
+expect "Authorization: ••••"
+! tmux capture-pane -pt "$session" | grep -q smoke-secret || fail "伏せるヘッダーが見えている"
+tmux send-keys -t "$session" r
+expect "→501"
+[ "$(ls "$dir/.devdeck/webhooks" | wc -l)" -eq 1 ] || fail "Webhook が保存されていない"
+
 # stubborn は SIGTERM を無視するので、強制終了まで進む。
 tmux send-keys -t "$session" q
 expect "EXIT=0"
 [ "$(left)" = 0 ] || fail "終了した後に子プロセスが残っている"
-echo "ok: 起動順、画面の表示、停止、再起動、検索、監視、Go のテスト、後始末"
+echo "ok: 起動順、画面の表示、停止、再起動、検索、監視、Go のテスト、Webhook、後始末"
