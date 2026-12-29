@@ -57,6 +57,11 @@ jobs:
           time go test ./...
       - run: blood test
       - run: blood build -o ./devdeck
+      - name: レポートの再生用の wasm が最新か
+        if: runner.os == 'Linux'
+        run: |
+          command -v wasm-ld || { sudo apt-get update -q && sudo apt-get install -qy lld; }
+          scripts/check-player.sh
       - name: 端末で動かす
         run: scripts/smoke.sh ./devdeck
       - name: PostgreSQL で DB のタブを確かめる
