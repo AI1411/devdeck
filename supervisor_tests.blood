@@ -1,0 +1,186 @@
+/// 本物の `/bin/sh` を動かして確かめる。
+namespace devdeck
+
+priv struct Seen {
+    log: str = "",
+    phases: Vec<Phase> = [],
+    done: bool = false,
+}
+
+priv fn proc(command: str) -> ProcSpec {
+    ProcSpec { name: "p", command: command.clone(), cwd: "/tmp" }
+}
+
+priv fn absorb(mut seen: Seen, move msg: Msg) {
+    match move msg {
+        .Output { bytes, .. } => seen.log.push(std.text.from_utf8_lossy(bytes.view_of())),
+        .Changed { phase, .. } => seen.phases.push(phase),
+        .Notice { text, .. } => seen.log.push("[$text]\n"),
+        .AllStopped => { seen.done = true }
+        .Select(_) => {}
+    }
+}
+
+/// `needle` がログに出るまで受け取る。`needle` が空なら `AllStopped` まで。
+priv fn pump(ch: std.sync.Channel<Msg>, mut seen: Seen, needle: str) -> bool {
+    for _ in 0u64..400 {
+        if seen.done || (needle.len() > 0 && seen.log.contains(needle)) { return true }
+        match ch.recv_timeout(25_000_000) {
+            .Ok(m) => absorb(mut seen, move m),
+            .Err(_) => {}
+        }
+    }
+    false
+}
+
+/// `specs` を動かし、`body` の後に `Shutdown` を送って、すべて終わるまで待つ。
+@inline
+priv fn with_deck(
+    specs: Vec<ProcSpec>,
+    mut seen: Seen,
+    body: (std.sync.Channel<Cmd>, std.sync.Channel<Msg>, std.sys.Waker, mut Seen) -> (),
+) needs { std.tasks.Tasks, pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.ProcSys, terminal.TermWakeSys, terminal.TermWakeCtlSys } fails { std.sys.IoError } {
+    let wch = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wch)
+    let ui = wch.waker()
+    let poller = std.sys.Poll.open()?
+    let kick = poller.waker(std.sys.WAKE_TOKEN)?
+    defer kick.release()
+    let pollers = std.sync.Channel.new<std.sys.Poller>(1)
+    defer std.sync.Channel.release(move pollers)
+    let _ = pollers.send(move poller)
+    let cmds = std.sync.Channel.new<Cmd>(16)
+    defer std.sync.Channel.release(move cmds)
+    let out = std.sync.Channel.new<Msg>(0)
+    defer std.sync.Channel.release(move out)
+    scope {
+        let t = fork { supervise(specs, cmds, out, ui, pollers, pty.WinSize.new(24, 80)) }
+        body(cmds, out, kick, mut seen)
+        let _ = cmds.send(.Shutdown)
+        kick.wake()
+        assert pump(out, mut seen, "")
+        t.join_ok()
+    }
+}
+
+test "shows output and the exit code" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, pty.PtySys, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys } {
+        let seen = Seen {}
+        with_deck([proc("echo hello $((40+2)); exit 3")].to_vec(), mut seen) { _, out, _, mut seen =>
+            assert pump(out, mut seen, "コード 3")
+        }?
+        assert seen.log.contains("hello 42")
+        assert seen.phases[1] == .Exited { code: 3 }
+    }
+}
+
+test "stop lets the process finish cleanly" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, pty.PtySys, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys } {
+        let seen = Seen {}
+        with_deck([proc("trap 'echo bye-$((1+1)); exit 0' TERM; echo re$((1))ady; while :; do sleep 0.05; done")].to_vec(), mut seen) { cmds, out, kick, mut seen =>
+            assert pump(out, mut seen, "re1ady")
+            let _ = cmds.send(.Stop(0))
+            kick.wake()
+            assert pump(out, mut seen, "停止しました")
+        }?
+        assert seen.log.contains("bye-2")
+        assert seen.phases.len() == 3
+        assert seen.phases[2] == .Stopped
+    }
+}
+
+test "a compound command ending in exec gets time to finish" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, pty.PtySys, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys } {
+        let seen = Seen {}
+        with_deck([proc("cd / && exec sh -c 'trap \"sleep 0.3; echo child-$((1+1)); exit 0\" TERM; echo re$((1))ady; while :; do sleep 0.05; done'")].to_vec(), mut seen) { cmds, out, kick, mut seen =>
+            assert pump(out, mut seen, "re1ady")
+            let _ = cmds.send(.Stop(0))
+            kick.wake()
+            assert pump(out, mut seen, "停止しました")
+        }?
+        assert seen.log.contains("child-2")
+    }
+}
+
+test "restart starts a new process after the old one ends" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, pty.PtySys, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys } {
+        let seen = Seen {}
+        with_deck([proc("echo u''p-$$; exec sleep 60")].to_vec(), mut seen) { cmds, out, kick, mut seen =>
+            assert pump(out, mut seen, "up-")
+            seen.log = ""
+            let _ = cmds.send(.Restart(0))
+            kick.wake()
+            assert pump(out, mut seen, "up-")
+            assert seen.log.contains("停止しました")
+        }?
+        assert seen.phases.len() == 5
+    }
+}
+
+test "kills a process that ignores the stop request after the grace period" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, pty.PtySys, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys } {
+        let seen = Seen {}
+        with_deck([proc("trap '' TERM; echo re$((1))ady; while :; do sleep 0.05; done")].to_vec(), mut seen) { cmds, out, kick, mut seen =>
+            assert pump(out, mut seen, "re1ady")
+            let _ = cmds.send(.Stop(0))
+            // 停止中の起動は、前のプロセスが消えてから行う。
+            let _ = cmds.send(.Start(0))
+            kick.wake()
+            assert pump(out, mut seen, "強制終了")
+            seen.log = ""
+            assert pump(out, mut seen, "re1ady")
+            assert seen.log.contains("停止しました")
+            let _ = cmds.send(.Kill)
+            kick.wake()
+        }?
+    }
+}
+
+test "leaves no background children behind" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, pty.PtySys, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys } {
+        let seen = Seen {}
+        with_deck([proc("(trap '' HUP TERM; sleep 61.25) & echo re$((1))ady; wait")].to_vec(), mut seen) { cmds, out, kick, mut seen =>
+            assert pump(out, mut seen, "re1ady")
+            let _ = cmds.send(.Kill)
+            kick.wake()
+            assert pump(out, mut seen, "強制終了")
+        }?
+        let left = std.sys.Process.run(std.sys.Command { args: ["-c", "ps -eo stat,args | grep -v '^Z' | grep -c '[s]leep 61.25' || true"], ..std.sys.command("/bin/sh") })?
+        assert left.stdout == "0\n"
+    }
+}
+
+test "cleans up children left by a parent that exits" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, pty.PtySys, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys } {
+        let seen = Seen {}
+        with_deck([proc("trap '' HUP; sleep 62.25 & echo parent-done")].to_vec(), mut seen) { cmds, out, kick, mut seen =>
+            assert pump(out, mut seen, "コード 0")
+            let _ = cmds.len() + (if kick.is_closed() { 1 } else { 0 })
+        }?
+        assert seen.log.contains("残っている子プロセス")
+    }
+}
+
+test "reports a missing folder and can still start others" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, pty.PtySys, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys } {
+        let seen = Seen {}
+        with_deck([ProcSpec { name: "a", command: "true", cwd: "/no/such/dir" }, proc("echo ok; exec sleep 60")].to_vec(), mut seen) { cmds, out, kick, mut seen =>
+            assert pump(out, mut seen, "ok")
+            let _ = cmds.len() + (if kick.is_closed() { 1 } else { 0 })
+        }?
+        assert seen.log.contains("/no/such/dir")
+        assert seen.phases[0] == .Failed
+    }
+}
+
+test "delivers all of a large output" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, pty.PtySys, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys } {
+        let seen = Seen {}
+        with_deck([proc("seq 1 200000; echo finished")].to_vec(), mut seen) { cmds, out, kick, mut seen =>
+            assert pump(out, mut seen, "コード 0")
+            let _ = cmds.len() + (if kick.is_closed() { 1 } else { 0 })
+        }?
+        assert seen.log.contains("\n200000\r\nfinished")
+        assert seen.log.contains("\n123456\r\n")
+    }
+}

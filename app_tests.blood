@@ -1,0 +1,136 @@
+namespace devdeck
+
+priv fn sample_app(n: u64) -> App {
+    let specs: Vec<ProcSpec> = []
+    for i in 0..n { specs.push(ProcSpec { name: "proc$i", command: "run $i", cwd: "/" }) }
+    App.new("devdeck.toml", specs)
+}
+
+priv fn key(code: u32, mods: u8 = 0) -> terminal.Event {
+    .Key { code, mods, kind: terminal.KEY_PRESS }
+}
+
+priv fn feed(mut a: App, proc: u64, text: str) {
+    let _ = a.apply(.Output { proc, bytes: std.bytes.of_str(text) })
+}
+
+priv fn sent(cmds: std.sync.Channel<Cmd>) -> Vec<Cmd> {
+    let out: Vec<Cmd> = []
+    let _ = cmds.drain(mut out)
+    out
+}
+
+test "shows every state with a mark and words" {
+    let a = sample_app(6)
+    let _ = a.apply(.Changed { proc: 0, phase: .Running { pid: 10 } })
+    let _ = a.apply(.Changed { proc: 1, phase: .Stopping { pid: 11 } })
+    let _ = a.apply(.Changed { proc: 2, phase: .Exited { code: 3 } })
+    let _ = a.apply(.Changed { proc: 3, phase: .Crashed { signal: 11 } })
+    let _ = a.apply(.Changed { proc: 4, phase: .Failed })
+    let t = tui.TestApp.new<Msg>(80, 24)
+    t.draw { mut v => a.draw(mut v) }
+    assert t.contains("2/6 稼働中")
+    assert t.row(1).contains("● proc0")
+    assert t.row(2).contains("停止中")
+    assert t.row(3).contains("終了 3")
+    assert t.row(4).contains("SIG 11")
+    assert t.row(5).contains("起動失敗")
+    assert t.row(6).contains("○ proc5")
+}
+
+test "switches logs and keeps the scroll position of each process" {
+    let a = sample_app(2)
+    for i in 0u64..100 { feed(mut a, 0, "first $i\n") }
+    feed(mut a, 1, "\x1b[31msecond\x1b[0m\n")
+    let cmds = std.sync.Channel.new<Cmd>(0)
+    defer std.sync.Channel.release(move cmds)
+    let t = tui.TestApp.new<Msg>(80, 24)
+    t.draw { mut v => a.draw(mut v) }
+    assert t.contains("first 99")
+    let _ = a.on_event(key(terminal.KEY_PAGE_UP), cmds)
+    t.draw { mut v => a.draw(mut v) }
+    assert !t.contains("first 99")
+    assert t.contains("Gで最新へ")
+    // さかのぼっている間に行が増えても、見ている場所は動かない。
+    let before = t.row(5)
+    feed(mut a, 0, "later\n")
+    t.draw { mut v => a.draw(mut v) }
+    assert t.row(5) == before
+    let _ = a.on_event(key('j'), cmds)
+    t.draw { mut v => a.draw(mut v) }
+    assert t.contains("second")
+    assert !t.contains("first")
+    let _ = a.on_event(key('k'), cmds)
+    let _ = a.on_event(key('G'), cmds)
+    t.draw { mut v => a.draw(mut v) }
+    assert t.contains("later")
+    assert sent(cmds).is_empty()
+}
+
+test "scrolling back to the end follows new lines again" {
+    let a = sample_app(1)
+    for i in 0u64..50 { feed(mut a, 0, "line $i\n") }
+    a.log_rows = 10
+    a.scroll(-5)
+    assert !a.procs[0].follow
+    a.scroll(5)
+    assert a.procs[0].follow
+}
+
+test "keys send the matching commands" {
+    let a = sample_app(2)
+    let cmds = std.sync.Channel.new<Cmd>(0)
+    defer std.sync.Channel.release(move cmds)
+    let _ = a.on_event(key('s'), cmds)
+    let _ = a.apply(.Changed { proc: 0, phase: .Running { pid: 1 } })
+    let _ = a.on_event(key('s'), cmds)
+    let _ = a.on_event(key('r'), cmds)
+    let _ = a.on_event(key('X'), cmds)
+    assert sent(cmds) == [Cmd.Start(0), Cmd.Stop(0), Cmd.Restart(0), Cmd.Stop(0), Cmd.Stop(1)].to_vec()
+    let _ = a.on_event(key('q'), cmds)
+    let _ = a.on_event(key('c', terminal.MOD_CTRL), cmds)
+    assert sent(cmds) == [Cmd.Shutdown, Cmd.Kill].to_vec()
+    assert a.apply(.AllStopped) == tui.Action.Quit
+}
+
+test "help opens and any key closes it without acting" {
+    let a = sample_app(1)
+    let cmds = std.sync.Channel.new<Cmd>(0)
+    defer std.sync.Channel.release(move cmds)
+    let _ = a.on_event(key('?'), cmds)
+    let t = tui.TestApp.new<Msg>(80, 24)
+    t.draw { mut v => a.draw(mut v) }
+    assert t.contains("すべて止めて終わる")
+    let _ = a.on_event(key('s'), cmds)
+    assert !a.help
+    assert sent(cmds).is_empty()
+}
+
+test "fits small screens and long lists" {
+    let a = sample_app(40)
+    a.selected = 39
+    let t = tui.TestApp.new<Msg>(80, 24)
+    t.draw { mut v => a.draw(mut v) }
+    assert t.contains("proc39")
+    assert !t.contains("proc0 ")
+    t.resize(20, 5)
+    t.draw { mut v => a.draw(mut v) }
+    assert t.contains("proc39")
+    t.resize(1, 1)
+    let _ = t.draw { mut v => a.draw(mut v) }
+}
+
+test "formats uptime" {
+    assert uptime_text(59_000_000_000) == "59s"
+    assert uptime_text(61_000_000_000) == "1m1s"
+    assert uptime_text(7_260_000_000_000) == "2h1m"
+}
+
+test "parses arguments" {
+    let none: Vec<str> = []
+    assert parse_args(none) is .Run { .. }
+    assert parse_args(["-f"].to_vec()) is .Bad { .. }
+    assert parse_args(["--nope"].to_vec()) is .Bad { .. }
+    let got = if parse_args(["-f", "a.toml"].to_vec()) is .Run { file } { file.clone() } else { "" }
+    assert got == "a.toml"
+}

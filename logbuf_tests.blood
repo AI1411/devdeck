@@ -1,0 +1,90 @@
+namespace devdeck
+
+priv fn line_text(b: LogBuf, n: u64) -> str {
+    let out = ""
+    for s in b.line(n) { out.push(s.text) }
+    out
+}
+
+test "splits lines and shows an unfinished line" {
+    let b = LogBuf.new()
+    b.push("one\r\ntwo\r\nthr")
+    assert b.end() == 3
+    assert line_text(b, 0) == "one"
+    assert line_text(b, 1) == "two"
+    assert line_text(b, 2) == "thr"
+    b.push("ee\n")
+    assert b.end() == 3
+    assert line_text(b, 2) == "three"
+}
+
+test "a lone carriage return rewrites the line" {
+    let b = LogBuf.new()
+    b.push("10%\r20%\r100%\r\ndone\n")
+    assert line_text(b, 0) == "100%"
+    assert line_text(b, 1) == "done"
+}
+
+test "keeps a character split between two reads" {
+    let b = LogBuf.new()
+    let bytes = std.bytes.of_str("起動\n")
+    b.push(bytes.view_of()[0..2])
+    b.push(bytes.view_of()[2..bytes.len()])
+    assert line_text(b, 0) == "起動"
+}
+
+test "turns colour codes into styles, also when split between reads" {
+    let b = LogBuf.new()
+    b.push("a\x1b[3")
+    b.push("1;1mred\x1b[0mz\x1b[38;5;200mp\x1b[38;2;1;2;3mq\n")
+    let l = b.line(0)
+    assert l.len() == 5
+    assert l[1].text == "red"
+    assert l[1].style.bold
+    assert l[1].style.foreground == ui.tokens.PackedColor.ansi(1)
+    assert !l[2].style.bold
+    assert l[3].style.foreground == ui.tokens.PackedColor.indexed(200)
+    assert l[4].style.foreground == ui.tokens.PackedColor.rgb(1, 2, 3)
+}
+
+test "drops other escape sequences and control bytes" {
+    let b = LogBuf.new()
+    b.push("\x1b]0;title\x07A\x1b[2K\x1b[?25lB\x1b]8;;http://x\x1b\\C\x1b(B\x08D\n")
+    assert line_text(b, 0) == "ABCD"
+}
+
+test "line numbers stay stable when old lines are dropped" {
+    let b = LogBuf.new()
+    for i in 0..LOG_MAX_LINES + 10 { b.push("line $i\n") }
+    assert b.first() == 10
+    assert b.end() == LOG_MAX_LINES + 10
+    assert line_text(b, 10) == "line 10"
+    assert line_text(b, 9) == ""
+}
+
+test "breaks endless lines" {
+    let b = LogBuf.new()
+    let chunk = std.bytes.Bytes.new()
+    for _ in 0u64..1000 { chunk.push_str("0123456789") }
+    for _ in 0u64..5 { b.push(chunk.view_of()) }
+    assert b.end() > 5
+}
+
+test "clear and notice" {
+    let b = LogBuf.new()
+    b.push("x\nhalf")
+    b.notice("終了")
+    assert line_text(b, 1) == "half"
+    assert line_text(b, 2) == "── 終了"
+    b.clear()
+    assert b.first() == b.end()
+    b.push("new\n")
+    assert line_text(b, b.first()) == "new"
+}
+
+test "horizontal scroll cuts by display width" {
+    let segs = [Seg { text: "ab", style: tui.Style.plain() }, Seg { text: "日本語", style: tui.Style.plain() }].to_vec()
+    let out = skip_columns(segs, 4)
+    assert out.len() == 1
+    assert out[0].text == "本語"
+}

@@ -1,0 +1,34 @@
+namespace devdeck
+
+priv fn config_message(text: str) -> str {
+    try { let _ = parse_config(text, "/w")?; "" } catch { ConfigError { msg } => msg }
+}
+
+test "parses processes in file order with defaults" {
+    let specs = parse_config("[[process]]\nname = \"web\"\ncommand = \"npm run dev\"\ncwd = \"front\"\nenv = { PORT = \"3000\" }\n\n[[process]]\nname = \"api\"\ncommand = \"go run .\"\nautostart = false\n", "/w")?
+    assert specs.len() == 2
+    assert specs[0].name == "web"
+    assert specs[0].cwd == "/w/front"
+    assert specs[0].autostart
+    assert specs[0].env[0].key == "PORT"
+    assert specs[0].env[0].value == "3000"
+    assert specs[1].command == "go run ."
+    assert specs[1].cwd == "/w"
+    assert !specs[1].autostart
+}
+
+test "keeps an absolute cwd" {
+    let specs = parse_config("[[process]]\nname = \"a\"\ncommand = \"x\"\ncwd = \"/srv/a\"\n", "/w")?
+    assert specs[0].cwd == "/srv/a"
+}
+
+test "explains what is wrong" {
+    assert config_message("") == "[[process]] が1つもありません"
+    assert config_message("[[process]]\ncommand = \"x\"\n").contains("name がありません")
+    assert config_message("[[process]]\nname = \"a\"\n").contains("command がありません")
+    assert config_message("[[process]]\nname = \"a\"\ncomand = \"x\"\n").contains("知らない項目")
+    assert config_message("[[process]]\nname = \"a\"\ncommand = 3\n").contains("文字列")
+    assert config_message("[[process]]\nname = \"a\"\ncommand = \"x\"\n[[process]]\nname = \"a\"\ncommand = \"y\"\n").contains("重複")
+    assert config_message("[[process]\n").contains("1行")
+    assert config_message("title = \"x\"\n").contains("知らない項目")
+}

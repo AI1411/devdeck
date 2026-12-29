@@ -2,7 +2,7 @@
 
 開発用のプロセスとログを1画面で扱う端末ツールです。Bloodで書いています。
 
-> 開発中です。まだインストールできません。
+> 開発中です。Homebrew での配布はまだです。
 
 `devdeck.toml` に普段使うコマンドを書いておくと、まとめて起動し、状態とログを切り替えて見られます。閉じると、起動したプロセスも止まります。
 
@@ -14,6 +14,33 @@
  ○ worker            停止 │ INFO GET /users 200
  s 起動/停止  r 再起動  S X R 一括  ? キー操作  q 終了
 ```
+
+## 使い方
+
+[Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) を入れて、ソースからビルドします。
+
+```sh
+blood build -o devdeck
+./devdeck            # ./devdeck.toml を読む
+./devdeck -f 別の.toml
+```
+
+```toml
+[[process]]
+name = "api"
+command = "go run ./cmd/api"
+
+[[process]]
+name = "web"
+command = "npm run dev"
+cwd = "web"                 # 設定ファイルのあるフォルダが基準
+env = { PORT = "3000" }
+autostart = false           # 自動では起動せず、s で起動する
+```
+
+`command` は `/bin/sh -c` で動きます。`準備; サーバー` のように続けて書くときは、最後を `準備; exec サーバー` としてください。`exec` がないと、停止時に先に終わるのはシェルで、サーバーが後始末をする時間がなくなることがあります。
+
+キー操作は画面で `?` を押すと出ます。`q` ですべて止めて終わります。
 
 ## 設計と実装タスク
 

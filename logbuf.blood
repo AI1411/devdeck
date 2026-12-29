@@ -1,0 +1,305 @@
+/// 1プロセス分のログ。PTYから届いたバイト列を、色付きの行に分けて保持する。
+namespace devdeck
+
+/// 保持する行数の上限。超えた分は古い行から捨てる。
+pub const LOG_MAX_LINES: u64 = 5000
+
+/// 改行なしで続く出力を区切る長さ。
+priv const LOG_MAX_LINE_BYTES: u64 = 8192
+
+/// 同じ見た目が続く文字列。
+pub struct Seg {
+    pub text: str,
+    pub style: tui.Style,
+}
+
+@derive(Copy)
+priv enum Esc {
+    None,
+    /// ESC の直後
+    Start,
+    /// CSI の途中
+    Csi,
+    /// OSC などの文字列。BEL か ST で終わる
+    Text,
+    /// 文字列の中で ESC が来た
+    TextEsc,
+    /// 文字集合の指定など、あと1バイトで終わる
+    One,
+}
+
+pub struct LogBuf {
+    priv lines: std.VecDeque<Vec<Seg>>,
+    /// これまでに捨てた行数。行番号は捨てた分も数えるので、古い行が消えても表示位置がずれない。
+    priv dropped: u64,
+    priv segs: Vec<Seg>,
+    priv pending: std.bytes.Bytes,
+    priv line_bytes: u64,
+    priv col: u64,
+    priv style: tui.Style,
+    priv esc: Esc,
+    priv params: std.bytes.Bytes,
+    priv return_pending: bool,
+}
+
+pub fn LogBuf.new() -> LogBuf {
+    LogBuf {
+        lines: std.VecDeque.new<Vec<Seg>>(),
+        dropped: 0,
+        segs: [],
+        pending: std.bytes.Bytes.new(),
+        line_bytes: 0,
+        col: 0,
+        style: tui.Style.plain(),
+        esc: .None,
+        params: std.bytes.Bytes.new(),
+        return_pending: false,
+    }
+}
+
+priv fn has_open_line(b: LogBuf) -> bool { b.segs.len() > 0 || b.pending.len() > 0 }
+
+/// 残っている最初の行の番号。
+pub fn LogBuf.first(b: LogBuf) -> u64 { b.dropped }
+
+/// 最後の行の次の番号。改行前の書きかけの行も1行と数える。
+pub fn LogBuf.end(b: LogBuf) -> u64 {
+    b.dropped + b.lines.len() + (if has_open_line(b) { 1 } else { 0 })
+}
+
+priv fn clean_text(raw: [u8]) -> str {
+    let s = std.text.from_utf8_lossy(raw)
+    if terminal.has_term_hazard(s) { terminal.sanitize(s) } else { s }
+}
+
+/// `n` 番の行を返す。範囲外なら空。
+pub fn LogBuf.line(b: LogBuf, n: u64) -> Vec<Seg> {
+    if n < b.dropped { return [] }
+    let i = n - b.dropped
+    if i < b.lines.len() {
+        return if b.lines.get(i) is .Some(l) { l.to_owned() } else { [] }
+    }
+    if i > b.lines.len() { return [] }
+    let out = b.segs.clone()
+    if b.pending.len() > 0 {
+        out.push(Seg { text: clean_text(b.pending.view_of()), style: b.style })
+    }
+    out
+}
+
+pub fn LogBuf.clear(mut b: LogBuf) {
+    b.dropped = b.end()
+    b.lines.clear()
+    b.segs.clear()
+    b.pending.clear()
+    b.line_bytes = 0
+    b.col = 0
+}
+
+priv fn flush_seg(mut b: LogBuf) {
+    if b.pending.len() == 0 { return }
+    b.segs.push(Seg { text: clean_text(b.pending.view_of()), style: b.style })
+    b.pending.clear()
+}
+
+priv fn end_line(mut b: LogBuf) {
+    flush_seg(mut b)
+    let line = std.mem.take(mut b.segs)
+    if b.lines.len() >= LOG_MAX_LINES {
+        let _ = b.lines.pop_front()
+        b.dropped += 1
+    }
+    b.lines.push_back(move line)
+    b.line_bytes = 0
+    b.col = 0
+    b.return_pending = false
+}
+
+priv fn put(mut b: LogBuf, c: u8) {
+    if b.return_pending {
+        // CR の後に文字が続いたら、進捗表示のような行の書き直しとみなす。
+        b.return_pending = false
+        b.segs.clear()
+        b.pending.clear()
+        b.line_bytes = 0
+        b.col = 0
+    }
+    // UTF-8 の途中では区切らない。
+    if b.line_bytes >= LOG_MAX_LINE_BYTES && (c & 0xC0u8) != 0x80u8 { end_line(mut b) }
+    b.pending.push_byte(c)
+    b.line_bytes += 1
+    if (c & 0xC0u8) != 0x80u8 { b.col += 1 }
+}
+
+/// devdeck 自身のお知らせを1行で追加する。
+pub fn LogBuf.notice(mut b: LogBuf, text: str) {
+    if has_open_line(b) { end_line(mut b) }
+    b.style = tui.Style.plain()
+    b.esc = .None
+    b.lines.push_back([Seg { text: "── $text", style: tui.Style { dim: true, ..tui.Style.plain() } }])
+    if b.lines.len() > LOG_MAX_LINES {
+        let _ = b.lines.pop_front()
+        b.dropped += 1
+    }
+}
+
+pub fn LogBuf.push(mut b: LogBuf, bytes: [u8]) {
+    for c in bytes {
+        match b.esc {
+            .None => push_plain(mut b, c),
+            .Start => {
+                b.params.clear()
+                b.esc = match c {
+                    '[' => Esc.Csi,
+                    ']' | 'P' | 'X' | '^' | '_' => Esc.Text,
+                    '(' | ')' | '*' | '+' | '#' | '%' | ' ' => Esc.One,
+                    _ => Esc.None,
+                }
+            }
+            .Csi => {
+                if c >= 0x40u8 && c <= 0x7Eu8 {
+                    if c == 'm' {
+                        flush_seg(mut b)
+                        b.style = apply_sgr(b.style, b.params.view_of())
+                    }
+                    b.esc = .None
+                } else if c == 0x1Bu8 {
+                    b.esc = .Start
+                } else if c < 0x20u8 {
+                    b.esc = .None
+                    push_plain(mut b, c)
+                } else if b.params.len() < 128 {
+                    b.params.push_bytes([c])
+                }
+            }
+            .Text => {
+                if c == 0x07u8 { b.esc = .None } else if c == 0x1Bu8 { b.esc = .TextEsc }
+            }
+            .TextEsc => {
+                b.esc = if c == '\\' { Esc.None } else { Esc.Text }
+            }
+            .One => { b.esc = .None }
+        }
+    }
+}
+
+priv fn push_plain(mut b: LogBuf, c: u8) {
+    match c {
+        0x1Bu8 => { b.esc = .Start }
+        '\n' => end_line(mut b),
+        '\r' => { b.return_pending = true }
+        '\t' => {
+            let n = 8 - b.col % 8
+            for _ in 0..n { put(mut b, ' ') }
+        }
+        _ => { if c >= 0x20u8 && c != 0x7Fu8 { put(mut b, c) } }
+    }
+}
+
+priv fn sgr_numbers(params: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let cur: u64 = 0
+    for c in params {
+        if c >= '0' && c <= '9' {
+            cur = std.num.min<u64>(cur * 10 + (c - '0').to_u64(), 9999)
+        } else if c == ';' || c == ':' {
+            out.push(cur)
+            cur = 0
+        } else {
+            // `CSI > 4 m` のような、色ではない指定。
+            return []
+        }
+    }
+    out.push(cur)
+    out
+}
+
+/// `38;5;n` と `38;2;r;g;b` の色と、読み終えた位置を返す。
+priv fn extended_color(ns: Vec<u64>, at: u64) -> (Option<ui.tokens.PackedColor>, u64) {
+    if at + 2 < ns.len() && ns[at + 1] == 5 {
+        let n = ns[at + 2]
+        return (if n < 256 { .Some(ui.tokens.PackedColor.indexed(n.to_u8())) } else { .None }, at + 3)
+    }
+    if at + 4 < ns.len() && ns[at + 1] == 2 {
+        let r = std.num.min<u64>(ns[at + 2], 255).to_u8()
+        let g = std.num.min<u64>(ns[at + 3], 255).to_u8()
+        let bl = std.num.min<u64>(ns[at + 4], 255).to_u8()
+        return (.Some(ui.tokens.PackedColor.rgb(r, g, bl)), at + 5)
+    }
+    (.None, ns.len())
+}
+
+/// SGR（文字の色や太字の指定）を今の見た目に重ねる。
+priv fn apply_sgr(from: tui.Style, params: [u8]) -> tui.Style {
+    let st = from
+    let ns = sgr_numbers(params)
+    let i: u64 = 0
+    while i < ns.len() {
+        let n = ns[i]
+        if n == 38 || n == 48 {
+            let (color, next) = extended_color(ns, i)
+            if color is .Some(c) {
+                if n == 38 { st.foreground = c } else { st.background = c }
+            }
+            i = next
+        } else {
+            if n >= 30 && n <= 37 {
+                st.foreground = ui.tokens.PackedColor.ansi((n - 30).to_u8())
+            } else if n >= 40 && n <= 47 {
+                st.background = ui.tokens.PackedColor.ansi((n - 40).to_u8())
+            } else if n >= 90 && n <= 97 {
+                st.foreground = ui.tokens.PackedColor.ansi((n - 82).to_u8())
+            } else if n >= 100 && n <= 107 {
+                st.background = ui.tokens.PackedColor.ansi((n - 92).to_u8())
+            } else {
+                match n {
+                    0 => { st = tui.Style.plain() }
+                    1 => { st.bold = true }
+                    2 => { st.dim = true }
+                    3 => { st.italic = true }
+                    4 => { st.underline = true }
+                    7 => { st.reverse = true }
+                    9 => { st.strike = true }
+                    22 => { st.bold = false; st.dim = false }
+                    23 => { st.italic = false }
+                    24 => { st.underline = false }
+                    27 => { st.reverse = false }
+                    29 => { st.strike = false }
+                    39 => { st.foreground = ui.tokens.PackedColor.default() }
+                    49 => { st.background = ui.tokens.PackedColor.default() }
+                    _ => {}
+                }
+            }
+            i += 1
+        }
+    }
+    st
+}
+
+/// 行の左から `skip` 桁を除く。横スクロール用。
+pub fn skip_columns(segs: Vec<Seg>, skip: u64) -> Vec<Seg> {
+    if skip == 0 { return segs.clone() }
+    let left = skip
+    let out: Vec<Seg> = []
+    for s in segs {
+        if left == 0 {
+            out.push(s.clone())
+        } else {
+            let w = ui.tokens.str_width_with(s.text, .Unicode)
+            if w <= left {
+                left -= w
+            } else {
+                let at: u64 = 0
+                while left > 0 && at < s.text.len() {
+                    let next = at + 1
+                    while next < s.text.len() && !s.text.is_char_boundary(next) { next += 1 }
+                    left = left.saturating_sub(ui.tokens.str_width_with(s.text[at..next], .Unicode))
+                    at = next
+                }
+                left = 0
+                out.push(Seg { text: s.text[at..s.text.len()].clone(), style: s.style })
+            }
+        }
+    }
+    out
+}

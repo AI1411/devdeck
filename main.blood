@@ -1,0 +1,147 @@
+namespace devdeck
+
+const VERSION: str = "0.1.0"
+
+const USAGE: str = """
+使い方: devdeck [-f ファイル]
+
+設定ファイル（既定は ./devdeck.toml）に書いた開発用プロセスを、1画面で動かします。
+
+  -f, --file ファイル  使う設定ファイル
+  -h, --help           この説明を表示する
+  -V, --version        バージョンを表示する
+
+設定ファイルの例:
+
+  [[process]]
+  name = "api"
+  command = "go run ./cmd/api"
+
+  [[process]]
+  name = "web"
+  command = "npm run dev"
+  cwd = "web"
+  env = { PORT = "3000" }
+  autostart = false
+"""
+
+pub enum Args {
+    Run { file: str },
+    Help,
+    Version,
+    Bad { msg: str },
+}
+
+pub fn parse_args(args: Vec<str>) -> Args {
+    let file = "devdeck.toml"
+    let i: u64 = 0
+    while i < args.len() {
+        match args[i] {
+            "-h" | "--help" => return .Help,
+            "-V" | "--version" => return .Version,
+            "-f" | "--file" => {
+                if i + 1 >= args.len() { return .Bad { msg: "${args[i]} の後にファイル名を書いてください" } }
+                file = args[i + 1].clone()
+                i += 1
+            }
+            _ => return .Bad { msg: "知らない引数です: ${args[i]}" },
+        }
+        i += 1
+    }
+    .Run { file }
+}
+
+priv fn load(file: str) -> Vec<ProcSpec> needs { std.sys.Fs } fails { ConfigError } {
+    let text = std.sys.Fs.read_text(file) catch {
+        std.sys.IoError { kind, .. } => fail ConfigError { msg: io_text(kind) },
+        std.Malformed { .. } => fail ConfigError { msg: "UTF-8 で保存してください" },
+    }
+    let dir = std.path.parent(file) catch { std.NotFound { .. } => "." }
+    parse_config(text, if dir.is_empty() { "." } else { dir })?
+}
+
+priv fn run_deck(file: str, specs: Vec<ProcSpec>) -> u8 needs {
+    std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.ProcSys,
+    std.os.Libc, std.os.ExitCleanup, pty.PtySys,
+    terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys
+} fails { std.sys.IoError } {
+    let config = tui.RunConfig { title: "devdeck", tick_ms: 1000 }
+    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let app = App.new(file, specs)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let ui_waker = wake.waker()
+    let poller = std.sys.Poll.open()?
+    let kick = poller.waker(std.sys.WAKE_TOKEN)?
+    defer kick.release()
+    let pollers = std.sync.Channel.new<std.sys.Poller>(1)
+    defer std.sync.Channel.release(move pollers)
+    let _ = pollers.send(move poller)
+    let cmds = std.sync.Channel.new<Cmd>(0)
+    defer std.sync.Channel.release(move cmds)
+    // 上限を付けて、画面が追いつかないときは子プロセスの出力側を待たせる。
+    let inbox = std.sync.Channel.new<Msg>(256)
+    defer std.sync.Channel.release(move inbox)
+
+    scope {
+        let worker = fork { supervise(specs, cmds, inbox, ui_waker, pollers, pty.WinSize.new(24, 80)) }
+        let status = tui.run(
+            mut rt, mut app, config, wake, inbox,
+            { mut a, mut v =>
+                a.draw(mut v)
+                let size = pty_size(v.width(), v.height())
+                if size != a.sent_size {
+                    a.sent_size = size
+                    let _ = cmds.send(.Resize { rows: size.0, cols: size.1 })
+                    kick.wake()
+                }
+            },
+            { mut a, move msg => a.apply(move msg) },
+            { mut a, ev, _ =>
+                let act = a.on_event(ev, cmds)
+                kick.wake()
+                act
+            },
+        )
+        // 画面が先に閉じた場合も、子プロセスを止めてから終わる。
+        std.sync.Channel.close(inbox)
+        std.sync.Channel.close(cmds)
+        kick.wake()
+        worker.join_ok()
+        if status == 0 { 0 } else { 1 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, std.os.Libc, std.os.ExitCleanup, pty.PtySys,
+        terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys
+    } {
+        match parse_args(std.os.args()) {
+            .Help => { std.sys.Stdio.write_out(USAGE) catch { std.sys.IoError { .. } => return 1 }; 0 }
+            .Version => { std.sys.Stdio.write_out("devdeck $VERSION\n") catch { std.sys.IoError { .. } => return 1 }; 0 }
+            .Bad { msg } => {
+                std.sys.Stdio.eprintln("devdeck: $msg\n使い方は devdeck --help で確認できます")
+                2
+            }
+            .Run { file } => {
+                let specs = load(file) catch {
+                    ConfigError { msg } => {
+                        std.sys.Stdio.eprintln("devdeck: $file: $msg\n設定の書き方は devdeck --help で確認できます")
+                        return 2
+                    }
+                }
+                if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+                    std.sys.Stdio.eprintln("devdeck: 端末で直接実行してください（パイプやリダイレクトでは使えません）")
+                    return 1
+                }
+                run_deck(file, specs) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("devdeck: $e")
+                        1
+                    }
+                }
+            }
+        }
+    }
+}

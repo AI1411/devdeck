@@ -1,0 +1,107 @@
+/// `devdeck.toml` の読み込みと検証。
+namespace devdeck
+
+pub struct EnvVar {
+    pub key: str,
+    pub value: str,
+}
+
+/// 設定ファイルに書かれた1つのプロセス。`cwd` は設定ファイルの場所を基準に解決済み。
+pub struct ProcSpec {
+    pub name: str,
+    pub command: str,
+    pub cwd: str,
+    pub autostart: bool = true,
+    pub env: Vec<EnvVar> = [],
+}
+
+@derive(Show)
+pub struct ConfigError {
+    pub msg: str,
+}
+
+priv fn bad(msg: str) -> ConfigError { ConfigError { msg: msg.clone() } }
+
+priv fn want_str(v: toml.Value, at: str) -> str fails { ConfigError } {
+    match v {
+        .Str(s) => s.clone(),
+        _ => fail bad("$at は文字列で書いてください"),
+    }
+}
+
+priv fn parse_env(v: toml.Value, at: str) -> Vec<EnvVar> fails { ConfigError } {
+    let out: Vec<EnvVar> = []
+    match v {
+        .Table(entries) => {
+            for e in entries {
+                if e.key.is_empty() || e.key.contains("=") {
+                    fail bad("$at に使えない環境変数名があります: \"${e.key}\"")
+                }
+                out.push(EnvVar { key: e.key.clone(), value: want_str(e.value, "$at.${e.key}")? })
+            }
+        }
+        _ => fail bad("$at は { KEY = \"値\" } の形で書いてください"),
+    }
+    out
+}
+
+priv fn parse_process(v: toml.Value, nth: u64, base_dir: str) -> ProcSpec fails { ConfigError } {
+    let at = "process[$nth]"
+    let spec = ProcSpec { name: "", command: "", cwd: base_dir.clone() }
+    match v {
+        .Table(entries) => {
+            for e in entries {
+                let here = "$at.${e.key}"
+                match e.key {
+                    "name" => { spec.name = want_str(e.value, here)?.trim().clone() }
+                    "command" => { spec.command = want_str(e.value, here)?.trim().clone() }
+                    "cwd" => { spec.cwd = std.path.join(base_dir, want_str(e.value, here)?) }
+                    "autostart" => {
+                        match e.value {
+                            .Bool(b) => { spec.autostart = b }
+                            _ => fail bad("$here は true か false で書いてください"),
+                        }
+                    }
+                    "env" => { spec.env = parse_env(e.value, here)? }
+                    _ => fail bad("$here は知らない項目です（使えるのは name, command, cwd, autostart, env）"),
+                }
+            }
+        }
+        _ => fail bad("process は [[process]] の形で書いてください"),
+    }
+    if spec.name.is_empty() { fail bad("$at に name がありません") }
+    if spec.command.is_empty() { fail bad("$at（${spec.name}）に command がありません") }
+    spec
+}
+
+/// `text` を検証して、書かれた順のプロセス一覧を返す。
+pub fn parse_config(text: str, base_dir: str) -> Vec<ProcSpec> fails { ConfigError } {
+    let doc = toml.parse(text) catch {
+        toml.Error { line, col, msg, .. } => fail bad("${line}行${col}列: $msg"),
+    }
+    let specs: Vec<ProcSpec> = []
+    match doc {
+        .Table(entries) => {
+            for e in entries {
+                if e.key != "process" {
+                    fail bad("${e.key} は知らない項目です（使えるのは [[process]]）")
+                }
+                match e.value {
+                    .Array(items) => {
+                        for i in 0..items.len() {
+                            let spec = parse_process(items[i], i + 1, base_dir)?
+                            for s in specs {
+                                if s.name == spec.name { fail bad("name が重複しています: ${spec.name}") }
+                            }
+                            specs.push(move spec)
+                        }
+                    }
+                    _ => fail bad("process は [[process]] の形で書いてください"),
+                }
+            }
+        }
+        _ => {}
+    }
+    if specs.is_empty() { fail bad("[[process]] が1つもありません") }
+    specs
+}
