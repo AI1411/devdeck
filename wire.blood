@@ -1,0 +1,202 @@
+/// 記録をバイト列にする、読み戻す。障害レポートに使う。
+///
+/// 1行目が `ReportHead`、続いて `Frame` が並ぶ。`Frame` は1行の JSON と、その直後の `size` バイト。
+/// 出力や Webhook の本文は JSON にすると膨らむので、`size` バイトの側に置く。
+namespace devdeck
+
+/// 形を変えたら増やす。
+pub const REPORT_VERSION: u32 = 1
+
+@derive(std.Json)
+pub struct ReportProc { pub name: str, pub command: str }
+
+@derive(std.Json)
+pub struct ReportHead {
+    pub version: u32,
+    pub source: str,
+    pub procs: Vec<ReportProc>,
+    pub test_dir: str = "",
+    pub hook_port: u16 = 0,
+    pub hook_forward: str = "",
+    pub db_env: str = "",
+    pub db_label: str = "",
+    /// 書き出した時刻と、壁時計に直す差。
+    pub now: u64,
+    pub offset_ns: i64,
+    /// 最初に開く位置。記録の先頭から数える。
+    pub open_at: u64,
+    /// 書き出したときに見ていたタブとプロセス。
+    pub tab: Tab,
+    pub selected: u64,
+    /// 初めの状態を作るためだけの件数。
+    pub before: u64,
+    pub count: u64,
+}
+
+@derive(std.Json)
+priv struct Frame {
+    at: u64,
+    size: u64 = 0,
+    /// Webhook のヘッダーの長さ。残りが本文。
+    cut: u64 = 0,
+    msg: Msg,
+}
+
+/// 伏せるヘッダーの値を消す。レポートは人に渡すものなので、元の値を残さない。
+pub fn redact_head(raw: [u8]) -> Vec<u8> {
+    let out = ""
+    let lines = std.text.from_utf8_lossy(raw).split("\r\n")
+    for i in 0..lines.len() {
+        if i > 0 { out.push("\r\n") }
+        let line = lines[i]
+        let colon = line.find(":") ?? 0
+        if i > 0 && colon > 0 && is_secret_header(line[0..colon]) {
+            out.push(line[0..colon])
+            out.push(": [redacted]")
+        } else {
+            out.push(line)
+        }
+    }
+    std.bytes.of_str(out)
+}
+
+priv fn put_frame(mut out: std.bytes.Bytes, at: u64, move msg: Msg) {
+    let blob: Vec<u8> = []
+    let cut: u64 = 0
+    let light: Msg = match move msg {
+        .Output { proc, bytes } => {
+            blob = bytes
+            .Output { proc, bytes: [] }
+        }
+        .Hook(.Arrived { item, record }) => {
+            blob = redact_head(record.raw_head)
+            cut = blob.len()
+            for b in record.body { blob.push(b) }
+            .Hook(.Arrived { item, record: HookRecord { id: record.id.clone(), raw_head: [], body: [] } })
+        }
+        other => other,
+    }
+    out.push_str(std.json.encode(Frame { at, size: blob.len(), cut, msg: move light }))
+    out.push_byte('\n')
+    out.push_bytes(blob)
+}
+
+/// 記録の始まりの画面を、当て直せば同じ表示になる `Msg` にする。色と使用量は残らない。
+pub fn App.as_moments(a: App) -> Vec<Moment> {
+    let out: Vec<Moment> = []
+    for i in 0..a.procs.len() {
+        let p = a.procs[i]
+        let since = if p.phase.is_live() { p.since_ns } else { a.now }
+        out.push(Moment { at: since, msg: .Changed { proc: i, phase: p.phase } })
+        let text = plain_log(p.log)
+        // 改行を待っている行は、続きが同じ行に入るようにする。
+        if p.log.complete_end() < p.log.end() && text.ends_with("\n") { text = text[0..text.len() - 1].clone() }
+        if !text.is_empty() { out.push(Moment { at: a.now, msg: .Output { proc: i, bytes: std.bytes.of_str(text) } }) }
+    }
+    if a.tests.ever {
+        out.push(Moment { at: a.now, msg: .Test(.Begin { label: a.tests.label.clone(), targets: [] }) })
+        let events: Vec<GoEvent> = []
+        for n in a.tests.tree.nodes {
+            if n.gone { continue }
+            events.push(GoEvent { action: if n.name.is_empty() { "start" } else { "run" }, pkg: n.pkg.clone(), name: n.name.clone() })
+            let text = plain_log(n.output)
+            if !text.is_empty() { events.push(GoEvent { action: "output", pkg: n.pkg.clone(), name: n.name.clone(), output: text }) }
+        }
+        // 子の結果を先に出す。親の結果は、出てこなかった子を隠すため。
+        for k in 0..a.tests.tree.nodes.len() {
+            let n = a.tests.tree.nodes[a.tests.tree.nodes.len() - 1 - k]
+            if n.gone { continue }
+            let action = match n.own { .Pass => "pass", .Fail | .BuildFail => "fail", .Skip => "skip", _ => "" }
+            if !action.is_empty() { events.push(GoEvent { action, pkg: n.pkg.clone(), name: n.name.clone(), elapsed: n.elapsed_ms.to_f64() / 1000.0 }) }
+        }
+        out.push(Moment { at: a.now, msg: .Test(.Events(events)) })
+        if !a.tests.running { out.push(Moment { at: a.now, msg: .Test(.End { finished: true, trouble: a.tests.tree.trouble.clone() }) }) }
+    }
+    if !a.hooks.items.is_empty() { out.push(Moment { at: a.now, msg: .Hook(.Loaded(a.hooks.items.clone())) }) }
+    if a.hooks.listening { out.push(Moment { at: a.now, msg: .Hook(.Listening) }) }
+    if !a.hooks.trouble.is_empty() { out.push(Moment { at: a.now, msg: .Hook(.Trouble(a.hooks.trouble.clone())) }) }
+    if a.db.ever { out.push(Moment { at: a.now, msg: .Db(.Rows { rows: a.db.rows.clone(), at_ns: a.db.ok_ns }) }) }
+    if !a.db.down.is_empty() { out.push(Moment { at: a.now, msg: .Db(.Down { why: a.db.down.clone(), retry_at: a.db.retry_at }) }) }
+    out
+}
+
+/// 今持っている記録のすべて。
+pub fn Deck.encode(d: Deck, now: u64) -> std.bytes.Bytes {
+    let h = d.history
+    let before = h.base.as_moments()
+    let at = if d.past is .Some(r) { r.pos } else { Rewind.open(h, d.app).pos }
+    let (tab, selected) = if d.past is .Some(r) { (r.view.tab, r.view.selected) } else { (d.app.tab, d.app.selected) }
+    let procs: Vec<ReportProc> = []
+    for p in d.app.procs { procs.push(ReportProc { name: p.name.clone(), command: p.command.clone() }) }
+    let head = ReportHead {
+        version: REPORT_VERSION, source: d.app.source.clone(), procs,
+        test_dir: d.app.tests.dir.clone(), hook_port: d.app.hooks.port, hook_forward: d.app.hooks.forward.clone(),
+        db_env: d.app.db.env.clone(), db_label: d.app.db.label.clone(),
+        now, offset_ns: d.offset_ns, open_at: at.saturating_sub(h.dropped), tab, selected, before: before.len(), count: h.end() - h.dropped,
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(std.json.encode(head))
+    out.push_byte('\n')
+    for m in before { put_frame(mut out, m.at, m.msg.clone()) }
+    for n in h.dropped..h.end() { if h.at(n) is .Some(m) { put_frame(mut out, m.at, m.msg.clone()) } }
+    out
+}
+
+priv fn line_end(raw: [u8], from: u64) -> u64 fails { std.Malformed } {
+    for i in from..raw.len() { if raw[i] == '\n' { return i } }
+    fail std.Malformed { at: from }
+}
+
+priv fn json_line<T: std.Json>(raw: [u8], mut at: u64) -> T fails { std.Malformed } {
+    let end = line_end(raw, at)?
+    let out = std.json.decode_bytes<T>(raw[at..end]) catch { std.json.Bad { .. } => fail std.Malformed { at } }
+    at = end + 1
+    out
+}
+
+priv fn take_frame(raw: [u8], mut at: u64) -> Moment fails { std.Malformed } {
+    let f = json_line<Frame>(raw, mut at)?
+    if f.size > raw.len() - at || f.cut > f.size { fail std.Malformed { at } }
+    let blob = raw[at..at + f.size]
+    at += f.size
+    let msg: Msg = match f.msg {
+        .Output { proc, .. } => .Output { proc, bytes: blob.to_vec() },
+        .Hook(.Arrived { item, record }) => .Hook(.Arrived {
+            item: item.clone(),
+            record: HookRecord { id: record.id.clone(), raw_head: blob[0..f.cut].to_vec(), body: blob[f.cut..blob.len()].to_vec() },
+        }),
+        other => other.clone(),
+    }
+    Moment { at: f.at, msg }
+}
+
+/// 読み戻す。巻き戻しの表示を、最初に見せる位置で開いた状態になる。
+pub fn decode_report(raw: [u8]) -> (Deck, ReportHead) fails { std.Malformed } {
+    let at: u64 = 0
+    let head = json_line<ReportHead>(raw, mut at)?
+    if head.version != REPORT_VERSION || head.procs.is_empty() { fail std.Malformed { at: 0 } }
+    let specs: Vec<ProcSpec> = []
+    for p in head.procs { specs.push(ProcSpec { name: p.name.clone(), command: p.command.clone(), cwd: "" }) }
+    let app = App.new(head.source, specs)
+    app.detached = true
+    app.tests = TestsView.new(head.test_dir)
+    app.hooks.port = head.hook_port
+    app.hooks.forward = head.hook_forward.clone()
+    app.db = DbView { env: head.db_env.clone(), label: head.db_label.clone() }
+    for _ in 0..head.before {
+        let m = take_frame(raw, mut at)?
+        app.now = m.at
+        let _ = app.apply(m.msg.clone())
+    }
+    let deck = Deck.new(move app, head.offset_ns)
+    // 上限は書き出す側で済んでいる。
+    deck.history.limit = std.u64.MAX
+    for _ in 0..head.count {
+        let m = take_frame(raw, mut at)?
+        let _ = deck.apply(m.at, m.msg.clone())
+    }
+    let _ = deck.app.apply(.Go(head.tab))
+    let _ = deck.app.apply(.Select(head.selected))
+    deck.past = .Some(Rewind.at(deck.history, deck.app, head.open_at))
+    (deck, head)
+}

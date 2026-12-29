@@ -1,7 +1,7 @@
 /// 操作の一覧。キー、`?` の説明、コマンドパレットのすべてがこの表を使う。
 namespace devdeck
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub enum Tab { Procs, Tests, Hooks, Db }
 
 pub const TABS: [Tab; 4] = [Tab.Procs, Tab.Tests, Tab.Hooks, Tab.Db]
@@ -41,6 +41,7 @@ pub enum Act {
     Save,
     Clear,
     Rewind,
+    Report,
     Palette,
     Help,
     Quit,
@@ -115,6 +116,7 @@ pub fn act_defs() -> Vec<ActDef> {
         def(.Go(.Hooks), "3", "Webhook のタブ", [k('3')]),
         def(.Go(.Db), "4", "DB のタブ", [k('4')]),
         def(.Rewind, "b", "巻き戻して見る / 今に戻る", [k('b')]),
+        def(.Report, "W", "記録をブラウザで開けるレポートに書き出す", [k('W')]),
         def(.Palette, "^p", "コマンドパレット", [ctrl('p')]),
         def(.Help, "?", "キー操作の一覧", [k('?')]),
         def(.Quit, "q ^c", "すべて止めて終了（2回で強制）", [k('q'), ctrl('c')]),
