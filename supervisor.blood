@@ -13,6 +13,17 @@ priv const KILL_WAIT_NS: u64 = 1_000_000_000
 /// 終了を見に行く間隔。出力はすぐ届くが、終了はポーリングで知る。
 priv const RUN_POLL_NS: u64 = 200_000_000
 priv const STOP_POLL_NS: u64 = 20_000_000
+priv const READY_POLL_NS: u64 = 100_000_000
+
+/// 準備完了を確かめる間隔。
+priv const PROBE_EVERY_NS: u64 = 500_000_000
+
+/// 自動の再起動をやめるまでの連続回数と、待ち時間の上限。
+pub const RETRY_LIMIT: u32 = 10
+priv const RETRY_MAX_SECS: u64 = 30
+
+/// これだけ動き続けたら、失敗の回数を数え直す。
+priv const RETRY_RESET_NS: u64 = 60_000_000_000
 
 /// 1回の巡回で1プロセスから読む回数の上限。出力の多いプロセスに独占させない。
 priv const READS_PER_TURN: u64 = 16
@@ -20,12 +31,21 @@ priv const READS_PER_TURN: u64 = 16
 priv const SIGTERM: i32 = 15
 priv const SIGKILL: i32 = 9
 
-/// 画面側からの指示。番号は設定ファイルに書かれた順。
+/// 裏側のタスクへの指示。番号は設定ファイルに書かれた順。
 @derive(Copy, Eq, Show)
 pub enum Cmd {
+    /// 止まっている依存先も起動する。
     Start(u64),
     Stop(u64),
     Restart(u64),
+    StartAll,
+    /// 依存している側から順に止める。
+    StopAll,
+    RestartAll,
+    /// 監視しているファイルが変わった。
+    Reload(u64),
+    /// 準備完了を確かめた結果。
+    Probed { proc: u64, gen: u64, ok: bool },
     Resize { rows: u16, cols: u16 },
     /// すべて止めて終わる。
     Shutdown,
@@ -36,12 +56,20 @@ pub enum Cmd {
 @derive(Copy, Eq, Show)
 pub enum Phase {
     Stopped,
+    /// 依存先の準備を待っている。
+    Waiting { on: u64 },
+    /// 動いているが、まだ準備完了ではない。
+    Starting { pid: u32 },
     Running { pid: u32 },
+    /// 動いているが、時間内に準備完了にならなかった。
+    Unready { pid: u32 },
     Stopping { pid: u32 },
     /// 自分で終わった。
     Exited { code: u32 },
     /// シグナルで落ちた。
     Crashed { signal: u32 },
+    /// 自動の再起動を待っている。
+    Retrying { at_ns: u64 },
     /// 起動できなかった。
     Failed,
 }
@@ -51,6 +79,10 @@ pub enum Msg {
     Output { proc: u64, bytes: Vec<u8> },
     Changed { proc: u64, phase: Phase },
     Notice { proc: u64, text: str },
+    /// `ps` の結果。取れなければ `.None`。
+    Table(Option<Vec<PsRow>>),
+    /// `lsof` の結果。取れなければ `.None`。
+    Ports(Option<Vec<PortRow>>),
     /// すべてのプロセスが終わり、このタスクも終わる。
     AllStopped,
     /// 一覧の行がクリックされた。
@@ -68,6 +100,24 @@ priv struct Slot {
     status: Option<pty.ExitStatus> = .None,
     kill_at: u64 = 0,
     give_up_at: u64 = 0,
+    /// 画面に知らせてある状態。
+    phase: Phase = .Stopped,
+    /// 依存先の準備ができしだい起動する。
+    wanted: bool = false,
+    /// 依存している側が止まりしだい停止する。
+    stop_wanted: bool = false,
+    gen: u64 = 0,
+    ready: bool = false,
+    unready: bool = false,
+    ready_deadline: u64 = 0,
+    next_probe: u64 = 0,
+    probing: bool = false,
+    started_at: u64 = 0,
+    fails: u32 = 0,
+    retry_at: u64 = 0,
+    /// 出力を行に分ける。ファイルに書くか、文字列を待つときだけ使う。
+    lines: LogBuf,
+    file: Option<LogFile> = .None,
 }
 
 priv fn group_alive(pid: i32) -> bool needs { std.sys.ProcSys } {
@@ -99,7 +149,48 @@ priv struct Supervisor {
     quitting: bool = false,
 }
 
-priv fn tell(out: std.sync.Channel<Msg>, waker: terminal.Waker, move msg: Msg) needs { terminal.TermWakeSys } {
+/// ログのファイルに書く。失敗したら一度だけ知らせ、プロセスはそのまま動かす。
+priv fn write_log(
+    mut s: Slot,
+    i: u64,
+    text: str,
+    out: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+) needs { std.sys.Fs, terminal.TermWakeSys } {
+    if text.is_empty() { return }
+    let held = std.mem.take(mut s.file)
+    if move held is .Some(f) {
+        if !f.broken {
+            try { f.write(text)? } catch {
+                std.sys.IoError { kind, .. } => {
+                    f.broken = true
+                    tell(out, waker, .Notice { proc: i, text: "ログを ${f.path} に書けないため、書き出しをやめます: ${io_text(kind)}" })
+                }
+            }
+        }
+        s.file = .Some(move f)
+    }
+}
+
+/// お知らせを画面とログのファイルの両方に出す。
+priv fn note(
+    mut s: Slot,
+    i: u64,
+    text: str,
+    out: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+) needs { std.sys.Fs, terminal.TermWakeSys } {
+    write_log(mut s, i, "── $text\n", out, waker)
+    tell(out, waker, .Notice { proc: i, text: text.clone() })
+}
+
+priv fn show(mut s: Slot, i: u64, phase: Phase, out: std.sync.Channel<Msg>, waker: terminal.Waker) needs { terminal.TermWakeSys } {
+    if s.phase == phase { return }
+    s.phase = phase
+    tell(out, waker, .Changed { proc: i, phase })
+}
+
+pub fn tell(out: std.sync.Channel<Msg>, waker: terminal.Waker, move msg: Msg) needs { terminal.TermWakeSys } {
     // 画面側が先に終わっていると閉じている。そのときは届け先がないので捨てる。
     if out.send(move msg) is .Ok(_) { let _ = waker.wake() }
 }
@@ -121,6 +212,7 @@ priv fn put_pty(mut s: Slot, move p: pty.Pty) needs { pty.PtySys, std.os.Libc } 
 priv fn spawn_slot(
     mut sv: Supervisor,
     i: u64,
+    now: u64,
     out: std.sync.Channel<Msg>,
     waker: terminal.Waker,
 ) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Poll, terminal.TermWakeSys } {
@@ -135,8 +227,8 @@ priv fn spawn_slot(
     // cwd の間違いは「コマンドが見つからない」と区別がつかないので、先に確かめる。
     let found = try { std.sys.Fs.exists(spec.cwd)? } catch { std.sys.IoError { .. } => false }
     if !found {
-        tell(out, waker, .Notice { proc: i, text: "起動できません: cwd ${spec.cwd} が見つかりません" })
-        tell(out, waker, .Changed { proc: i, phase: .Failed })
+        note(mut sv.slots[i], i, "起動できません: cwd ${spec.cwd} が見つかりません", out, waker)
+        show(mut sv.slots[i], i, .Failed, out, waker)
         return
     }
     let started = try {
@@ -147,12 +239,12 @@ priv fn spawn_slot(
         true
     } catch {
         std.sys.IoError { kind, .. } => {
-            tell(out, waker, .Notice { proc: i, text: "起動できません: ${io_text(kind)}" })
+            note(mut sv.slots[i], i, "起動できません: ${io_text(kind)}", out, waker)
             false
         }
     }
     if !started {
-        tell(out, waker, .Changed { proc: i, phase: .Failed })
+        show(mut sv.slots[i], i, .Failed, out, waker)
         return
     }
     sv.slots[i].stopping = false
@@ -160,6 +252,14 @@ priv fn spawn_slot(
     sv.slots[i].status = .None
     sv.slots[i].kill_at = 0
     sv.slots[i].give_up_at = 0
+    sv.slots[i].gen += 1
+    sv.slots[i].started_at = now
+    sv.slots[i].ready = spec.ready is .Started
+    sv.slots[i].unready = false
+    sv.slots[i].ready_deadline = now + spec.ready_timeout_ns
+    sv.slots[i].next_probe = now
+    sv.slots[i].probing = false
+    sv.slots[i].lines = LogBuf.new()
     sv.slots[i].watched = try {
         std.sys.Poll.register(mut sv.poller, sv.slots[i].fd, token_of(i), std.sys.Interest.of(.Readable))?
         true
@@ -167,8 +267,9 @@ priv fn spawn_slot(
         // 監視できなくても、巡回のたびに読みに行くので動作は続く。
         std.sys.IoError { .. } => false,
     }
-    tell(out, waker, .Notice { proc: i, text: "起動: ${spec.command}" })
-    tell(out, waker, .Changed { proc: i, phase: .Running { pid: sv.slots[i].pid.to_u32() } })
+    note(mut sv.slots[i], i, "起動: ${spec.command}", out, waker)
+    let pid = sv.slots[i].pid.to_u32()
+    show(mut sv.slots[i], i, if sv.slots[i].ready { .Running { pid } } else { .Starting { pid } }, out, waker)
 }
 
 priv fn signal_slot(mut s: Slot, kill: bool) needs { pty.PtySys, std.sys.ProcSys } {
@@ -194,11 +295,49 @@ priv fn begin_stop(
     out: std.sync.Channel<Msg>,
     waker: terminal.Waker,
 ) needs { pty.PtySys, std.sys.ProcSys, terminal.TermWakeSys } {
+    s.stop_wanted = false
     if s.pty is .None || s.stopping { return }
     s.stopping = true
     s.kill_at = now + STOP_GRACE_NS
     signal_slot(mut s, false)
-    tell(out, waker, .Changed { proc: i, phase: .Stopping { pid: s.pid.to_u32() } })
+    show(mut s, i, .Stopping { pid: s.pid.to_u32() }, out, waker)
+}
+
+/// 出力を行に分けてファイルに書き、待っている文字列が出たかを調べる。
+priv fn scan_output(
+    mut s: Slot,
+    i: u64,
+    bytes: [u8],
+    out: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+) needs { std.sys.Fs, terminal.TermWakeSys } {
+    let awaited: Option<str> = if !s.ready && !s.stopping && s.spec.ready is .Log(t) { .Some(t.clone()) } else { .None }
+    if s.file is .None && awaited is .None { return }
+    // 行は古い順に捨てられるので、捨てられる前に取り出せる長さで区切る。
+    let at: u64 = 0
+    let found = false
+    let text = ""
+    while at < bytes.len() {
+        let end = std.num.min<u64>(at + 4096, bytes.len())
+        s.lines.push(bytes[at..end])
+        at = end
+        for line in s.lines.take_lines() {
+            if awaited is .Some(t) && line.contains(t) { found = true }
+            text.push(line)
+            text.push("\n")
+        }
+    }
+    if awaited is .Some(t) && s.lines.open_line().contains(t) { found = true }
+    write_log(mut s, i, text, out, waker)
+    if found { mark_ready(mut s, i, out, waker) }
+}
+
+priv fn mark_ready(mut s: Slot, i: u64, out: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.sys.Fs, terminal.TermWakeSys } {
+    if s.ready || s.stopping || s.pty is .None { return }
+    s.ready = true
+    s.unready = false
+    note(mut s, i, "準備完了", out, waker)
+    show(mut s, i, .Running { pid: s.pid.to_u32() }, out, waker)
 }
 
 /// 届いている出力を読む。まだ残っていそうなら true。
@@ -207,7 +346,7 @@ priv fn read_slot(
     i: u64,
     out: std.sync.Channel<Msg>,
     waker: terminal.Waker,
-) -> bool needs { pty.PtySys, std.os.Libc, terminal.TermWakeSys } {
+) -> bool needs { pty.PtySys, std.os.Libc, std.sys.Fs, terminal.TermWakeSys } {
     let buf = std.bytes.Bytes.new()
     let more = true
     let held = move s.pty
@@ -226,6 +365,7 @@ priv fn read_slot(
         s.pty = .None
         more = false
     }
+    if buf.len() > 0 { scan_output(mut s, i, buf.view_of(), out, waker) }
     if buf.len() > 0 { tell(out, waker, .Output { proc: i, bytes: std.bytes.Bytes.into_vec(move buf) }) }
     more
 }
@@ -250,6 +390,171 @@ priv fn unwatch(mut sv: Supervisor, i: u64) needs { std.sys.Poll } {
     }
 }
 
+/// 終わったプロセスを片付け、次に起動するかどうかを決める。
+priv fn settle(
+    mut sv: Supervisor,
+    i: u64,
+    now: u64,
+    phase: Phase,
+    asked: bool,
+    out: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+) needs { std.sys.Fs, terminal.TermWakeSys } {
+    let quitting = sv.quitting
+    let again = sv.slots[i].restart && !quitting
+    sv.slots[i].stopping = false
+    sv.slots[i].stop_wanted = false
+    sv.slots[i].restart = false
+    sv.slots[i].kill_at = 0
+    sv.slots[i].give_up_at = 0
+    sv.slots[i].unready = false
+    // 自分が終わることを準備完了とするものだけ、終わった後も完了のままにする。
+    let completed = sv.slots[i].spec.ready is .Exit && !asked && phase == .Exited { code: 0 }
+    sv.slots[i].ready = completed
+    if completed { note(mut sv.slots[i], i, "準備完了", out, waker) }
+    if again {
+        sv.slots[i].wanted = true
+        return
+    }
+    let bad = !(phase == .Exited { code: 0 })
+    let retry = !quitting && !asked && match sv.slots[i].spec.restart {
+        .Never => false,
+        .OnFailure => bad,
+        .Always => true,
+    }
+    if !retry {
+        show(mut sv.slots[i], i, phase, out, waker)
+        return
+    }
+    if now.saturating_sub(sv.slots[i].started_at) >= RETRY_RESET_NS { sv.slots[i].fails = 0 }
+    sv.slots[i].fails += 1
+    let n = sv.slots[i].fails
+    if n >= RETRY_LIMIT {
+        note(mut sv.slots[i], i, "続けて $n 回終わったため、自動の再起動をやめました", out, waker)
+        show(mut sv.slots[i], i, phase, out, waker)
+        return
+    }
+    let secs = retry_delay_secs(n)
+    let at_ns = now + secs * 1_000_000_000
+    sv.slots[i].retry_at = at_ns
+    note(mut sv.slots[i], i, "$secs 秒後に再起動します（$n 回目）", out, waker)
+    show(mut sv.slots[i], i, .Retrying { at_ns }, out, waker)
+}
+
+/// `n` 回目の失敗の後に待つ秒数。1、2、4…と延ばす。
+pub fn retry_delay_secs(n: u32) -> u64 {
+    let secs: u64 = 1
+    for _ in 1..n { secs = std.num.min<u64>(secs * 2, RETRY_MAX_SECS) }
+    secs
+}
+
+/// `i` を起動の対象にする。止まっている依存先も対象にする。
+priv fn want_start(mut sv: Supervisor, i: u64, now: u64) {
+    if sv.slots[i].pty is .Some(_) {
+        if sv.slots[i].stopping { sv.slots[i].restart = true }
+        sv.slots[i].stop_wanted = false
+        return
+    }
+    if sv.slots[i].wanted { return }
+    sv.slots[i].wanted = true
+    sv.slots[i].fails = 0
+    sv.slots[i].retry_at = 0
+    sv.slots[i].ready = false
+    let deps = sv.slots[i].spec.deps.clone()
+    for d in deps {
+        if sv.slots[d].unready {
+            // もう一度待つ。
+            sv.slots[d].unready = false
+            sv.slots[d].ready_deadline = now + sv.slots[d].spec.ready_timeout_ns
+        }
+        if !sv.slots[d].ready { want_start(mut sv, d, now) }
+    }
+}
+
+priv enum DepState {
+    Ready,
+    Wait(u64),
+    /// 待っても準備完了にならない。
+    Dead { dep: u64, why: str },
+}
+
+priv fn dep_state(sv: Supervisor, i: u64) -> DepState {
+    let wait: Option<u64> = .None
+    for d in sv.slots[i].spec.deps {
+        let s = sv.slots[d]
+        if s.ready && !s.stopping && !s.stop_wanted { continue }
+        if s.unready { return .Dead { dep: d, why: "が時間内に準備完了にならなかった" } }
+        let coming = s.pty is .Some(_) && (!s.stopping || s.restart)
+        if !coming && !s.wanted && s.retry_at == 0 { return .Dead { dep: d, why: "が動いていない" } }
+        if wait is .None { wait = .Some(d) }
+    }
+    match wait { .Some(d) => .Wait(d), .None => .Ready }
+}
+
+/// 依存先の準備ができたものを起動する。何か変わったら true。
+priv fn launch_wanted(
+    mut sv: Supervisor,
+    now: u64,
+    out: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+) -> bool needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Poll, terminal.TermWakeSys } {
+    let changed = false
+    for i in 0..sv.slots.len() {
+        if !sv.slots[i].wanted { continue }
+        if sv.quitting { sv.slots[i].wanted = false; continue }
+        match dep_state(sv, i) {
+            .Ready => {
+                sv.slots[i].wanted = false
+                spawn_slot(mut sv, i, now, out, waker)
+                changed = true
+            }
+            .Wait(d) => show(mut sv.slots[i], i, .Waiting { on: d }, out, waker),
+            .Dead { dep, why } => {
+                sv.slots[i].wanted = false
+                note(mut sv.slots[i], i, "${sv.slots[dep].spec.name} ${why}ため、起動しません", out, waker)
+                show(mut sv.slots[i], i, .Failed, out, waker)
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+/// 依存している側がすべて止まったものから停止する。
+priv fn run_stops(mut sv: Supervisor, now: u64, out: std.sync.Channel<Msg>, waker: terminal.Waker) needs { pty.PtySys, std.sys.ProcSys, terminal.TermWakeSys } {
+    for i in 0..sv.slots.len() {
+        if !sv.slots[i].stop_wanted { continue }
+        let blocked = false
+        for s in sv.slots {
+            if s.pty is .Some(_) && (s.stop_wanted || s.stopping) && s.spec.deps.contains(i) { blocked = true }
+        }
+        if !blocked { begin_stop(mut sv.slots[i], i, now, out, waker) }
+    }
+}
+
+/// 準備完了の確認を頼み、時間切れを調べる。
+priv fn check_ready(
+    mut s: Slot,
+    i: u64,
+    now: u64,
+    probes: std.sync.Channel<Probe>,
+    out: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+) needs { std.sys.Fs, terminal.TermWakeSys } {
+    if s.pty is .None || s.ready || s.unready || s.stopping { return }
+    if now >= s.ready_deadline {
+        s.unready = true
+        note(mut s, i, "${s.spec.ready_timeout_ns / 1_000_000_000} 秒待ちましたが、準備完了になりません", out, waker)
+        show(mut s, i, .Unready { pid: s.pid.to_u32() }, out, waker)
+        return
+    }
+    if s.probing || now < s.next_probe { return }
+    if (s.spec.ready is .Port(_)) || (s.spec.ready is .Http { .. }) || (s.spec.ready is .Command(_)) {
+        s.probing = true
+        let _ = probes.send(Probe { proc: i, gen: s.gen, ready: s.spec.ready.clone(), cwd: s.spec.cwd.clone(), env: s.spec.env.clone() })
+    }
+}
+
 /// 1プロセス分の巡回。まだ読める出力があれば true。
 priv fn tend_slot(
     mut sv: Supervisor,
@@ -268,7 +573,7 @@ priv fn tend_slot(
         }
         if sv.slots[i].status is .Some(_) && !sv.slots[i].stopping && group_alive(sv.slots[i].pid) {
             // 親だけ先に終わった。残りがポートをつかんだままにならないよう片付ける。
-            tell(out, waker, .Notice { proc: i, text: "残っている子プロセスを終了します" })
+            note(mut sv.slots[i], i, "残っている子プロセスを終了します", out, waker)
             signal_group(sv.slots[i].pid, SIGTERM)
             sv.slots[i].kill_at = now + STOP_GRACE_NS
         }
@@ -278,7 +583,7 @@ priv fn tend_slot(
     if eof { unwatch(mut sv, i) }
 
     if sv.slots[i].kill_at != 0 && now >= sv.slots[i].kill_at {
-        tell(out, waker, .Notice { proc: i, text: "終わらないため強制終了します" })
+        note(mut sv.slots[i], i, "終わらないため強制終了します", out, waker)
         signal_slot(mut sv.slots[i], true)
         sv.slots[i].kill_at = 0
         sv.slots[i].give_up_at = now + KILL_WAIT_NS
@@ -300,20 +605,40 @@ priv fn tend_slot(
             .Crashed { signal } => "シグナル $signal で終了しました",
             _ => "停止しました",
         }
-        tell(out, waker, .Notice { proc: i, text })
-        let again = sv.slots[i].restart && !sv.quitting
-        sv.slots[i].stopping = false
-        sv.slots[i].restart = false
-        sv.slots[i].kill_at = 0
-        sv.slots[i].give_up_at = 0
-        if again {
-            spawn_slot(mut sv, i, out, waker)
-        } else {
-            tell(out, waker, .Changed { proc: i, phase })
-        }
+        let rest = sv.slots[i].lines.open_line()
+        if !rest.is_empty() { write_log(mut sv.slots[i], i, "$rest\n", out, waker) }
+        note(mut sv.slots[i], i, text, out, waker)
+        settle(mut sv, i, now, phase, asked, out, waker)
         return false
     }
     more
+}
+
+/// 停止を頼む。`in_order` なら、依存している側が止まるのを待つ。
+priv fn request_stop(
+    mut sv: Supervisor,
+    i: u64,
+    now: u64,
+    in_order: bool,
+    out: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+) needs { pty.PtySys, std.sys.Fs, std.sys.ProcSys, terminal.TermWakeSys } {
+    sv.slots[i].restart = false
+    if sv.slots[i].pty is .Some(_) {
+        if in_order && !sv.slots[i].stopping {
+            sv.slots[i].stop_wanted = true
+        } else {
+            begin_stop(mut sv.slots[i], i, now, out, waker)
+        }
+        return
+    }
+    let pending = sv.slots[i].wanted || sv.slots[i].retry_at != 0
+    sv.slots[i].wanted = false
+    sv.slots[i].retry_at = 0
+    if pending {
+        note(mut sv.slots[i], i, "起動の予約を取り消しました", out, waker)
+        show(mut sv.slots[i], i, .Stopped, out, waker)
+    }
 }
 
 priv fn handle_cmd(
@@ -325,27 +650,42 @@ priv fn handle_cmd(
 ) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Poll, std.sys.ProcSys, terminal.TermWakeSys } {
     let n = sv.slots.len()
     match cmd {
-        .Start(i) => {
-            if i >= n || sv.quitting { return }
-            if sv.slots[i].pty is .None {
-                spawn_slot(mut sv, i, out, waker)
-            } else if sv.slots[i].stopping {
-                sv.slots[i].restart = true
-            }
-        }
-        .Stop(i) => {
-            if i >= n { return }
-            sv.slots[i].restart = false
-            begin_stop(mut sv.slots[i], i, now, out, waker)
-        }
+        .Start(i) => { if i < n && !sv.quitting { want_start(mut sv, i, now) } }
+        .StartAll => { if !sv.quitting { for i in 0..n { want_start(mut sv, i, now) } } }
+        .Stop(i) => { if i < n { request_stop(mut sv, i, now, false, out, waker) } }
+        .StopAll => { for i in 0..n { request_stop(mut sv, i, now, true, out, waker) } }
         .Restart(i) => {
             if i >= n || sv.quitting { return }
+            sv.slots[i].fails = 0
             if sv.slots[i].pty is .None {
-                spawn_slot(mut sv, i, out, waker)
+                want_start(mut sv, i, now)
             } else {
-                sv.slots[i].restart = true
                 begin_stop(mut sv.slots[i], i, now, out, waker)
+                sv.slots[i].restart = true
             }
+        }
+        .RestartAll => {
+            if sv.quitting { return }
+            for i in 0..n {
+                request_stop(mut sv, i, now, true, out, waker)
+                sv.slots[i].fails = 0
+                if sv.slots[i].pty is .Some(_) { sv.slots[i].restart = true }
+            }
+            for i in 0..n { if sv.slots[i].pty is .None { want_start(mut sv, i, now) } }
+        }
+        .Reload(i) => {
+            if i >= n || sv.quitting || sv.slots[i].stopping || sv.slots[i].stop_wanted { return }
+            // 手で止めたものと、まだ起動していないものは、そのままにする。
+            let p = sv.slots[i].phase
+            if p == .Stopped || (p is .Waiting) { return }
+            note(mut sv.slots[i], i, "ファイルが変わったため再起動します", out, waker)
+            handle_cmd(mut sv, .Restart(i), now, out, waker)
+        }
+        .Probed { proc: i, gen, ok } => {
+            if i >= n || sv.slots[i].gen != gen { return }
+            sv.slots[i].probing = false
+            sv.slots[i].next_probe = now + PROBE_EVERY_NS
+            if ok { mark_ready(mut sv.slots[i], i, out, waker) }
         }
         .Resize { rows, cols } => {
             sv.size = pty.WinSize.new(rows, cols)
@@ -358,12 +698,12 @@ priv fn handle_cmd(
         }
         .Shutdown => {
             sv.quitting = true
-            for i in 0..n { begin_stop(mut sv.slots[i], i, now, out, waker) }
+            for i in 0..n { request_stop(mut sv, i, now, true, out, waker) }
         }
         .Kill => {
             sv.quitting = true
             for i in 0..n {
-                begin_stop(mut sv.slots[i], i, now, out, waker)
+                request_stop(mut sv, i, now, false, out, waker)
                 if sv.slots[i].kill_at != 0 { sv.slots[i].kill_at = now }
             }
         }
@@ -381,12 +721,28 @@ pub fn supervise(
     waker: terminal.Waker,
     pollers: std.sync.Channel<std.sys.Poller>,
     size: pty.WinSize,
+    probes: std.sync.Channel<Probe>,
+    log_dir: Option<str> = .None,
 ) needs { pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.ProcSys, terminal.TermWakeSys } {
     let poller = pollers.recv() catch { std.sync.ChannelClosed { .. } => return }
     let sv = Supervisor { slots: [], poller: move poller, size }
-    for s in specs { sv.slots.push(Slot { spec: s.clone() }) }
+    for i in 0..specs.len() {
+        let slot = Slot { spec: specs[i].clone(), lines: LogBuf.new() }
+        if log_dir is .Some(dir) {
+            slot.file = try {
+                .Some(LogFile.open(dir, file_name_for(specs[i].name, i))?)
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    tell(out, waker, .Notice { proc: i, text: "ログを $dir に書けません: ${io_text(kind)}" })
+                    .None
+                }
+            }
+        }
+        sv.slots.push(move slot)
+    }
+    let first = std.sys.Clock.now()
     for i in 0..sv.slots.len() {
-        if sv.slots[i].spec.autostart { spawn_slot(mut sv, i, out, waker) }
+        if sv.slots[i].spec.autostart { want_start(mut sv, i, first) }
     }
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(64)
     while true {
@@ -404,13 +760,24 @@ pub fn supervise(
         let more = false
         for i in 0..sv.slots.len() {
             if tend_slot(mut sv, i, now, out, waker) { more = true }
+            check_ready(mut sv.slots[i], i, now, probes, out, waker)
+            if sv.slots[i].retry_at != 0 && now >= sv.slots[i].retry_at {
+                sv.slots[i].retry_at = 0
+                sv.slots[i].wanted = true
+            }
         }
+        run_stops(mut sv, now, out, waker)
+        while launch_wanted(mut sv, now, out, waker) {}
         let live = false
         let stopping = false
+        let starting = false
+        let retry_at = std.u64.MAX
         for s in sv.slots {
+            if s.retry_at != 0 { retry_at = std.num.min<u64>(retry_at, s.retry_at) }
             if s.pty is .Some(_) {
                 live = true
-                if s.stopping || s.status is .Some(_) { stopping = true }
+                if s.stopping || s.stop_wanted || s.status is .Some(_) { stopping = true }
+                if !s.ready && !s.unready { starting = true }
             }
         }
         if sv.quitting && !live { break }
@@ -418,8 +785,12 @@ pub fn supervise(
             .Some(0)
         } else if stopping {
             .Some(STOP_POLL_NS)
+        } else if starting {
+            .Some(READY_POLL_NS)
         } else if live {
             .Some(RUN_POLL_NS)
+        } else if retry_at != std.u64.MAX {
+            .Some(retry_at.saturating_sub(now))
         } else {
             .None
         }

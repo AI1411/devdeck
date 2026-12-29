@@ -1,18 +1,9 @@
 /// 画面の状態、描画、キー操作。
 namespace devdeck
 
-pub struct ProcView {
-    pub name: str,
-    pub command: str,
-    pub phase: Phase = .Stopped,
-    /// 起動を画面に反映した時刻。0 なら動いていない。
-    pub since_ns: u64 = 0,
-    pub log: LogBuf,
-    /// 表示の先頭の行番号。`follow` の間は使わない。
-    pub top: u64 = 0,
-    pub follow: bool = true,
-    pub skip: u64 = 0,
-}
+/// キー入力の行き先。
+@derive(Copy, Eq, Show)
+pub enum Mode { Normal, Search, Palette, Help }
 
 pub struct App {
     pub source: str,
@@ -21,21 +12,48 @@ pub struct App {
     pub list_top: u64 = 0,
     pub log_rows: u64 = 0,
     pub list_rows: u64 = 0,
-    pub help: bool = false,
+    pub mode: Mode = .Normal,
     pub quitting: bool = false,
     /// 最後に知らせたPTYの大きさ。
     pub sent_size: (u16, u16),
+    pub defs: Vec<ActDef>,
+    pub search: tui.TextInputState,
+    /// 検索を始める前の検索語。Esc で戻す。
+    priv old_query: str = "",
+    pub palette: Palette,
+    /// 下の行に出すお知らせ。次のキーで消える。
+    pub flash: str = "",
+    /// ログの保存を頼まれたプロセス。ファイルを書く側が取り出す。
+    pub save: Option<u64> = .None,
+    /// 直近の `ps` の結果。
+    priv table: Vec<PsRow> = [],
 }
 
 pub fn App.new(source: str, specs: Vec<ProcSpec>) -> App {
     let procs: Vec<ProcView> = []
-    for s in specs {
-        procs.push(ProcView { name: s.name.clone(), command: s.command.clone(), log: LogBuf.new() })
+    for s in specs { procs.push(ProcView.new(s.name, s.command)) }
+    App {
+        source: source.clone(), procs: move procs, sent_size: (0, 0), defs: act_defs(),
+        search: tui.TextInputState.single_line(), palette: Palette.new([]),
     }
-    App { source: source.clone(), procs: move procs, sent_size: (0, 0) }
 }
 
-pub fn Phase.is_live(p: Phase) -> bool { (p is .Running) || (p is .Stopping) }
+pub fn Phase.pid(p: Phase) -> Option<u32> {
+    match p {
+        .Starting { pid } | .Running { pid } | .Unready { pid } | .Stopping { pid } => .Some(pid),
+        _ => .None,
+    }
+}
+
+pub fn Phase.is_live(p: Phase) -> bool { p.pid() is .Some(_) }
+
+/// 止める対象があるか。起動を待っているものを含む。
+priv fn can_stop(p: Phase) -> bool {
+    match p {
+        .Starting { .. } | .Running { .. } | .Unready { .. } | .Waiting { .. } | .Retrying { .. } => true,
+        _ => false,
+    }
+}
 
 pub fn App.live_count(a: App) -> u64 {
     let n: u64 = 0
@@ -64,137 +82,247 @@ pub fn uptime_text(ns: u64) -> str {
     "${m / 60}h${m % 60}m"
 }
 
+priv fn measure(mut p: ProcView, table: Vec<PsRow>) {
+    p.members = if p.phase.pid() is .Some(pid) { family(table, pid) } else { [] }
+    p.usage = usage_of(table, p.members)
+}
+
 /// 裏側から届いたメッセージを状態に反映する。
 pub fn App.apply(mut a: App, move msg: Msg) -> tui.Action {
     match move msg {
         .Output { proc, bytes } => {
-            if proc < a.procs.len() { a.procs[proc].log.push(bytes.view_of()) }
-            .Redraw
+            if proc < a.procs.len() {
+                a.procs[proc].log.push(bytes.view_of())
+                a.procs[proc].refresh_hits()
+            }
         }
         .Notice { proc, text } => {
-            if proc < a.procs.len() { a.procs[proc].log.notice(text) }
-            .Redraw
+            if proc < a.procs.len() {
+                a.procs[proc].log.notice(text)
+                a.procs[proc].refresh_hits()
+            }
         }
         .Changed { proc, phase } => {
             if proc < a.procs.len() {
+                // 準備完了になっただけなら、動いている時間は数え直さない。
+                let same = a.procs[proc].phase.is_live() && a.procs[proc].phase.pid() == phase.pid()
                 a.procs[proc].phase = phase
-                if !(phase is .Stopping) { a.procs[proc].since_ns = 0 }
+                if !same {
+                    a.procs[proc].since_ns = 0
+                    a.procs[proc].members = []
+                    a.procs[proc].usage = .None
+                    a.procs[proc].ports = .None
+                }
             }
-            .Redraw
         }
-        .AllStopped => .Quit,
-        .Select(i) => {
-            if i < a.procs.len() { a.selected = i }
-            .Redraw
+        .Table(rows) => {
+            a.table = rows ?? []
+            for i in 0..a.procs.len() { measure(mut a.procs[i], a.table) }
+        }
+        .Ports(rows) => {
+            for i in 0..a.procs.len() {
+                a.procs[i].ports = if rows is .Some(r) && !a.procs[i].members.is_empty() {
+                    .Some(ports_of(r, a.procs[i].members))
+                } else {
+                    .None
+                }
+            }
+        }
+        .AllStopped => return .Quit,
+        .Select(i) => { if i < a.procs.len() { a.selected = i } }
+    }
+    .Redraw
+}
+
+/// 選択中のログを `delta` 行動かす。
+pub fn App.scroll(mut a: App, delta: i64) { a.procs[a.selected].scroll(delta, a.log_rows) }
+
+/// 今の状態で意味のある操作か。
+pub fn App.can(a: App, act: Act) -> bool {
+    let p = a.procs[a.selected]
+    match act {
+        .NextHit | .PrevHit => p.hit_count() > 0,
+        .Filter | .Unsearch => !p.query.is_empty(),
+        .Down | .Up => a.procs.len() > 1,
+        .StopAll => { for q in a.procs { if can_stop(q.phase) { return true } }; false }
+        .StartAll => { for q in a.procs { if !can_stop(q.phase) { return true } }; false }
+        .Left => p.skip > 0,
+        .Save | .Clear => p.log.end() > p.log.first(),
+        _ => true,
+    }
+}
+
+priv fn toggle_title(p: ProcView) -> str { if can_stop(p.phase) { "停止" } else { "起動" } }
+
+/// 今使える操作だけをパレットに並べる。
+priv fn choices(a: App) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    for i in 0..a.procs.len() {
+        let name = a.procs[i].name.clone()
+        out.push(Choice { act: .Toggle, proc: .Some(i), title: "$name: ${toggle_title(a.procs[i])}", keys: "s" })
+        out.push(Choice { act: .Restart, proc: .Some(i), title: "$name: 再起動", keys: "r" })
+        if i != a.selected { out.push(Choice { act: .Down, proc: .Some(i), title: "$name: ログを見る", keys: "" }) }
+    }
+    for d in a.defs {
+        let per_proc = d.act == Act.Toggle || d.act == Act.Restart || d.act == Act.Down || d.act == Act.Up || d.act == Act.Palette
+        if !per_proc && a.can(d.act) { out.push(Choice { act: d.act, proc: .None, title: d.title.clone(), keys: d.keys.clone() }) }
+    }
+    out
+}
+
+/// 1つの操作を行う。
+pub fn App.run_act(mut a: App, act: Act, cmds: std.sync.Channel<Cmd>) {
+    let i = a.selected
+    let n = a.procs.len()
+    let rows = a.log_rows
+    let page = std.num.max<u64>(rows, 2).to_i64() - 1
+    if !a.can(act) { return }
+    match act {
+        .Down => { a.selected = (i + 1) % n }
+        .Up => { a.selected = (i + n - 1) % n }
+        .Toggle => { let _ = cmds.send(if can_stop(a.procs[i].phase) { Cmd.Stop(i) } else { Cmd.Start(i) }) }
+        .Restart => { let _ = cmds.send(.Restart(i)) }
+        .StartAll => { let _ = cmds.send(.StartAll) }
+        .StopAll => { let _ = cmds.send(.StopAll) }
+        .RestartAll => { let _ = cmds.send(.RestartAll) }
+        .PageUp => a.scroll(-page),
+        .PageDown => a.scroll(page),
+        .Top => a.procs[i].set_pos(Pos { top: a.procs[i].first(), follow: false }),
+        .Bottom => a.procs[i].set_pos(Pos {}),
+        .Left => { a.procs[i].skip = a.procs[i].skip.saturating_sub(8) }
+        .Right => { a.procs[i].skip += 8 }
+        .Search => {
+            a.old_query = a.procs[i].query.clone()
+            a.search.set_text("")
+            a.mode = .Search
+        }
+        .NextHit => a.procs[i].jump(true, rows),
+        .PrevHit => a.procs[i].jump(false, rows),
+        .Filter => a.procs[i].toggle_filter(),
+        .Unsearch => a.procs[i].set_query(""),
+        .Save => { a.save = .Some(i) }
+        .Clear => a.procs[i].clear_log(),
+        .Palette => {
+            a.palette = Palette.new(choices(a))
+            a.mode = .Palette
+        }
+        .Help => { a.mode = .Help }
+        .Quit => {
+            // 2回目は猶予を待たない。
+            let _ = cmds.send(if a.quitting { Cmd.Kill } else { Cmd.Shutdown })
+            a.quitting = true
+            a.mode = .Normal
         }
     }
 }
 
-priv fn log_top(p: ProcView, rows: u64) -> u64 {
-    let last = p.log.end().saturating_sub(rows)
-    let lowest = std.num.max<u64>(p.log.first(), last)
-    if p.follow { return lowest }
-    std.num.clamp<u64>(p.top, p.log.first(), lowest)
+/// 入力欄にキーか貼り付けを渡す。
+priv fn type_into(mut input: tui.TextInputState, ev: terminal.Event, raw: [u8]) -> tui.InputAction {
+    match ev {
+        .Key { code, mods, kind, .. } => input.handle_key(tui.KeyEvent { code, mods, kind }),
+        .Paste { span } => {
+            let from = std.num.min<u64>(span.off.to_u64(), raw.len())
+            let to = std.num.min<u64>(from + span.len.to_u64(), raw.len())
+            let text = clean_text(raw[from..to])
+            if input.paste(std.text.lines(text)[0]) { .Changed } else { .None }
+        }
+        _ => .None,
+    }
 }
 
-/// 選択中のログを `delta` 行動かす。末尾に着いたら追従に戻る。
-pub fn App.scroll(mut a: App, delta: i64) {
-    let rows = a.log_rows
+priv fn on_search(mut a: App, ev: terminal.Event, raw: [u8]) -> tui.Action {
     let i = a.selected
-    let at = log_top(a.procs[i], rows)
-    let bottom = std.num.max<u64>(a.procs[i].log.first(), a.procs[i].log.end().saturating_sub(rows))
-    let to = if delta < 0 { at.saturating_sub(delta.unsigned_abs()) } else { at + delta.to_u64() }
-    to = std.num.clamp<u64>(to, a.procs[i].log.first(), bottom)
-    a.procs[i].top = to
-    a.procs[i].follow = to >= bottom && delta >= 0
+    match type_into(mut a.search, ev, raw) {
+        .Changed => {
+            a.procs[i].set_query(a.search.text())
+            a.procs[i].jump_near(a.log_rows)
+        }
+        .Submit => {
+            // 何も入れずに確定したら、前の検索語のままにする。
+            if a.search.is_empty() { a.procs[i].set_query(a.old_query) }
+            a.mode = .Normal
+        }
+        .Cancel => {
+            a.procs[i].set_query(a.old_query)
+            a.mode = .Normal
+        }
+        _ => {}
+    }
+    .Redraw
+}
+
+priv fn on_palette(mut a: App, ev: terminal.Event, raw: [u8], cmds: std.sync.Channel<Cmd>) -> tui.Action {
+    if pressed(ev, terminal.KEY_DOWN) || pressed(ev, 'n', terminal.MOD_CTRL) { a.palette.move_by(true); return .Redraw }
+    if pressed(ev, terminal.KEY_UP) || pressed(ev, 'p', terminal.MOD_CTRL) { a.palette.move_by(false); return .Redraw }
+    match type_into(mut a.palette.input, ev, raw) {
+        .Changed => a.palette.filter(),
+        .Submit => {
+            a.mode = .Normal
+            if a.palette.at < a.palette.found.len() {
+                let c = a.palette.all[a.palette.found[a.palette.at]].clone()
+                if c.proc is .Some(i) { a.selected = i }
+                // 「ログを見る」は、選ぶだけで済んでいる。
+                if !(c.act == Act.Down && c.proc is .Some(_)) { a.run_act(c.act, cmds) }
+            }
+        }
+        .Cancel => { a.mode = .Normal }
+        _ => {}
+    }
+    .Redraw
 }
 
 priv fn pressed(ev: terminal.Event, code: u32, mods: u8 = 0) -> bool {
     tui.matches_chord(tui.chord(code, mods), ev)
 }
 
-priv fn send_all(a: App, cmds: std.sync.Channel<Cmd>, make: u64 -> Cmd) {
-    for i in 0..a.procs.len() { let _ = cmds.send(make(i)) }
-}
-
-/// キーとマウスの操作。裏側への指示は `cmds` に入れる。
-pub fn App.on_event(mut a: App, ev: terminal.Event, cmds: std.sync.Channel<Cmd>) -> tui.Action {
+/// キーとマウスの操作。裏側への指示は `cmds` に入れる。`raw` は貼り付けの中身がある入力。
+pub fn App.on_event(mut a: App, ev: terminal.Event, raw: [u8], cmds: std.sync.Channel<Cmd>) -> tui.Action {
     if ev is .Mouse { kind, .. } {
+        if a.mode == Mode.Palette || a.mode == Mode.Help { return .None }
         if kind == terminal.MOUSE_SCROLL_UP { a.scroll(-3); return .Redraw }
         if kind == terminal.MOUSE_SCROLL_DOWN { a.scroll(3); return .Redraw }
         return .None
     }
     if ev is .Resize { .. } { return .Redraw }
-    if pressed(ev, 'q') || pressed(ev, 'c', terminal.MOD_CTRL) {
-        // 2回目は猶予を待たない。
-        let _ = cmds.send(if a.quitting { Cmd.Kill } else { Cmd.Shutdown })
-        a.quitting = true
-        a.help = false
-        return .Redraw
+    let key = ev is .Key { kind, .. } && kind != terminal.KEY_RELEASE
+    if !key && !(ev is .Paste { .. }) { return .None }
+    a.flash = ""
+    // どこにいても、Ctrl-c では終われるようにする。
+    if pressed(ev, 'c', terminal.MOD_CTRL) { a.run_act(.Quit, cmds); return .Redraw }
+    match a.mode {
+        .Search => return on_search(mut a, ev, raw),
+        .Palette => return on_palette(mut a, ev, raw, cmds),
+        .Help => { a.mode = .Normal; return .Redraw }
+        .Normal => {}
     }
-    if a.help {
-        if ev is .Key { kind, .. } && kind != terminal.KEY_RELEASE {
-            a.help = false
-            return .Redraw
-        }
-        return .None
+    match act_for(a.defs, ev) {
+        .Some(act) => { a.run_act(act, cmds); .Redraw }
+        .None => .Redraw,
     }
-    let n = a.procs.len()
-    let page = std.num.max<u64>(a.log_rows, 2).to_i64() - 1
-    let i = a.selected
-    if pressed(ev, 'j') || pressed(ev, terminal.KEY_DOWN) {
-        a.selected = (i + 1) % n
-    } else if pressed(ev, 'k') || pressed(ev, terminal.KEY_UP) {
-        a.selected = (i + n - 1) % n
-    } else if pressed(ev, 's') {
-        let live = a.procs[i].phase is .Running
-        let _ = cmds.send(if live { Cmd.Stop(i) } else { Cmd.Start(i) })
-    } else if pressed(ev, 'r') {
-        let _ = cmds.send(.Restart(i))
-    } else if pressed(ev, 'S') {
-        send_all(a, cmds) { j => Cmd.Start(j) }
-    } else if pressed(ev, 'X') {
-        send_all(a, cmds) { j => Cmd.Stop(j) }
-    } else if pressed(ev, 'R') {
-        send_all(a, cmds) { j => Cmd.Restart(j) }
-    } else if pressed(ev, terminal.KEY_PAGE_UP) || pressed(ev, 'u', terminal.MOD_CTRL) {
-        a.scroll(-page)
-    } else if pressed(ev, terminal.KEY_PAGE_DOWN) || pressed(ev, 'd', terminal.MOD_CTRL) {
-        a.scroll(page)
-    } else if pressed(ev, 'g') || pressed(ev, terminal.KEY_HOME) {
-        a.procs[i].top = a.procs[i].log.first()
-        a.procs[i].follow = false
-    } else if pressed(ev, 'G') || pressed(ev, terminal.KEY_END) {
-        a.procs[i].follow = true
-    } else if pressed(ev, terminal.KEY_RIGHT) || pressed(ev, 'l') {
-        a.procs[i].skip += 8
-    } else if pressed(ev, terminal.KEY_LEFT) || pressed(ev, 'h') {
-        a.procs[i].skip = a.procs[i].skip.saturating_sub(8)
-    } else if pressed(ev, 'c') {
-        a.procs[i].log.clear()
-        a.procs[i].follow = true
-    } else if pressed(ev, '?') {
-        a.help = true
-    } else {
-        return .None
-    }
-    .Redraw
 }
 
 priv fn phase_mark(p: Phase, th: tui.Theme) -> (str, tui.InkPen) {
     match p {
         .Running { .. } => ("●", th.ok),
-        .Stopping { .. } => ("◐", th.warn),
+        .Starting { .. } | .Stopping { .. } => ("◐", th.warn),
+        .Waiting { .. } | .Retrying { .. } => ("◌", th.warn),
+        .Unready { .. } => ("●", th.danger),
         .Stopped => ("○", th.faint),
         .Exited { code } => if code == 0 { ("○", th.quiet) } else { ("✕", th.danger) },
         .Crashed { .. } | .Failed => ("✕", th.danger),
     }
 }
 
+priv fn secs_left(at_ns: u64, now: u64) -> u64 { (at_ns.saturating_sub(now) + 999_999_999) / 1_000_000_000 }
+
 priv fn phase_text(p: ProcView, now: u64) -> str {
     match p.phase {
         .Running { .. } => uptime_text(now.saturating_sub(p.since_ns)),
+        .Starting { .. } => "準備中",
+        .Unready { .. } => "準備未完",
         .Stopping { .. } => "停止中",
+        .Waiting { .. } => "待機",
+        .Retrying { at_ns } => "再起動 ${secs_left(at_ns, now)}s",
         .Stopped => "停止",
         .Exited { code } => if code == 0 { "完了" } else { "終了 $code" },
         .Crashed { signal } => "SIG $signal",
@@ -202,10 +330,33 @@ priv fn phase_text(p: ProcView, now: u64) -> str {
     }
 }
 
+/// CPU、メモリ、ポート。取れない値は「-」にする。
+pub fn usage_text(p: ProcView) -> str {
+    let out = if p.usage is .Some(u) { "${u.cpu10 / 10}.${u.cpu10 % 10}% ${size_text(u.rss_kb)}" } else { "-% -" }
+    if p.ports is .Some(ports) {
+        for port in ports { out.push(" :$port") }
+    } else {
+        out.push(" :-")
+    }
+    out
+}
+
+priv fn detail_text(a: App, i: u64) -> str {
+    let p = a.procs[i]
+    match p.phase {
+        .Waiting { on } => "${a.procs[on].name} の準備待ち",
+        _ => if p.phase.is_live() { usage_text(p) } else { "" },
+    }
+}
+
+/// 一覧の1プロセスに使う行数。入り切らないときは1行にし、選択中の詳細をログの見出しに出す。
+priv fn item_rows(a: App) -> u64 { if a.procs.len() * 2 <= a.list_rows { 2 } else { 1 } }
+
 priv fn draw_list(mut a: App, mut v: tui.View<Msg>, width: u16) {
     let th = v.theme()
     let now = v.now()
-    let rows = a.list_rows
+    let tall = item_rows(a)
+    let rows = a.list_rows / tall
     if a.selected < a.list_top { a.list_top = a.selected }
     if rows > 0 && a.selected >= a.list_top + rows { a.list_top = a.selected - rows + 1 }
     v.col_keyed("list", width: .fixed(width), height: .Fill, clip: true) { v =>
@@ -214,11 +365,16 @@ priv fn draw_list(mut a: App, mut v: tui.View<Msg>, width: u16) {
             let (mark, pen) = phase_mark(a.procs[i].phase, th)
             let on = i == a.selected
             v.indexed(i) { v =>
-                v.row_keyed("proc", width: .Fill, height: .fixed(1), gap: 1, padding: .x(1), selected: on,
+                v.col_keyed("proc", width: .Fill, height: .fixed(tall.to_u16()), padding: .x(1), selected: on,
                     background: if on { th.selected } else { ui.tokens.PackedColor.default() }) { v =>
-                    v.text(mark, foreground: pen.foreground, width: .fixed(1))
-                    v.text(a.procs[i].name, width: .Fill, height: .fixed(1), foreground: th.text.foreground, bold: on)
-                    v.text(phase_text(a.procs[i], now), height: .fixed(1), foreground: pen.foreground)
+                    v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+                        v.text(mark, foreground: pen.foreground, width: .fixed(1))
+                        v.text(a.procs[i].name, width: .Fill, height: .fixed(1), foreground: th.text.foreground, bold: on)
+                        v.text(phase_text(a.procs[i], now), height: .fixed(1), foreground: pen.foreground)
+                    }
+                    if tall == 2 {
+                        v.text("  ${detail_text(a, i)}", width: .Fill, height: .fixed(1), foreground: th.quiet.foreground)
+                    }
                 }
                 v.on_click(.Select(i))
             }
@@ -229,18 +385,26 @@ priv fn draw_list(mut a: App, mut v: tui.View<Msg>, width: u16) {
 priv fn draw_log(a: App, mut v: tui.View<Msg>) {
     let th = v.theme()
     let p = a.procs[a.selected]
-    let top = log_top(p, a.log_rows)
-    let end = std.num.min<u64>(top + a.log_rows, p.log.end())
+    let top = p.top(a.log_rows)
+    let end = std.num.min<u64>(top + a.log_rows, p.end())
     v.col_keyed("log", width: .Fill, height: .Fill, clip: true, padding: .x(1)) { v =>
         v.row(width: .Fill, height: .fixed(1), gap: 2) { v =>
             v.text(p.name, foreground: th.title.foreground, bold: true, height: .fixed(1))
             v.text(p.command, foreground: th.quiet.foreground, width: .Fill, height: .fixed(1))
+            if item_rows(a) == 1 { v.text(detail_text(a, a.selected), foreground: th.quiet.foreground, height: .fixed(1)) }
+            if !p.query.is_empty() {
+                let how = if p.filter { "絞り込み" } else { "検索" }
+                v.text("$how「${p.query}」${p.hit_count()}行", foreground: th.accent.foreground, height: .fixed(1))
+            }
             if p.skip > 0 { v.text("→${p.skip}桁", foreground: th.warn.foreground, height: .fixed(1)) }
-            if !p.follow { v.text("${end}/${p.log.end()}行 Gで最新へ", foreground: th.warn.foreground, height: .fixed(1)) }
+            if !p.pos().follow { v.text("${end}/${p.end()}行 Gで最新へ", foreground: th.warn.foreground, height: .fixed(1)) }
         }
         v.divider(foreground: th.border)
-        for n in top..end {
-            let segs = skip_columns(p.log.line(n), p.skip)
+        for k in top..end {
+            let n = p.line_at(k)
+            let line = p.log.line(n)
+            if !p.query.is_empty() { line = highlight(line, p.query, p.cur is .Some(c) && c == n) }
+            let segs = skip_columns(line, p.skip)
             v.rich(width: .Fill, height: .fixed(1), foreground: th.text.foreground) { v =>
                 if segs.is_empty() { v.span(" ") }
                 for s in segs { v.span(s.text, s.style) }
@@ -249,26 +413,68 @@ priv fn draw_log(a: App, mut v: tui.View<Msg>) {
     }
 }
 
-priv fn draw_help(mut v: tui.View<Msg>) {
+priv fn draw_help(a: App, mut v: tui.View<Msg>) {
     let th = v.theme()
-    let rows = [
-        ("j / k / ↑ / ↓", "プロセスを選ぶ"),
-        ("s", "起動 / 停止"),
-        ("r", "再起動"),
-        ("S / X / R", "すべて起動 / 停止 / 再起動"),
-        ("PgUp / PgDn", "ログを送る（Ctrl-u / Ctrl-d）"),
-        ("g / G", "ログの先頭 / 最新"),
-        ("← / →", "ログを横に送る（h / l）"),
-        ("c", "ログを消す"),
-        ("q", "すべて止めて終わる（2回で強制終了）"),
-    ]
-    tui.kit.modal(mut v, "help", "キー操作", .{ width: .fixed(56) }) { mut v =>
-        for r in rows {
+    // 低い画面では2列にして、すべて見えるようにする。
+    let n = a.defs.len()
+    let columns: u64 = if n + 4 > v.height().to_u64() && v.width() >= 78 { 2 } else { 1 }
+    let per = (n + columns - 1) / columns
+    let width: u16 = if columns == 2 { std.num.min<u64>(v.width().to_u64(), 88).to_u16() } else { 50 }
+    tui.kit.modal(mut v, "help", "キー操作", .{ width: .fixed(width) }) { mut v =>
+        for r in 0..per {
             v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
-                v.text(r.0, width: .fixed(15), foreground: th.accent.foreground, bold: true, height: .fixed(1))
-                v.text(r.1, width: .Fill, foreground: th.text.foreground, height: .fixed(1))
+                for c in 0..columns {
+                    let at = c * per + r
+                    if at < n {
+                        v.text(a.defs[at].keys, width: .fixed(8), foreground: th.accent.foreground, bold: true, height: .fixed(1))
+                        v.text(a.defs[at].title, width: .Fill, foreground: th.text.foreground, height: .fixed(1))
+                    }
+                }
             }
         }
+    }
+}
+
+priv fn draw_palette(mut a: App, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let rows = std.num.min<u64>(std.num.max<u64>(v.height().to_u64(), 9) - 8, 14)
+    let width = std.num.min<u64>(v.width().to_u64(), 60).to_u16()
+    let top = if a.palette.at >= rows { a.palette.at - rows + 1 } else { 0 }
+    tui.kit.modal(mut v, "palette", "コマンドパレット", .{ width: .fixed(width) }) { mut v =>
+        tui.text_input_themed(mut v, "query", mut a.palette.input, "操作名かプロセス名", tui.TextInputOptions { height: .fixed(1) })
+        if a.palette.found.is_empty() { v.text("一致する操作がありません", foreground: th.quiet.foreground) }
+        for r in top..std.num.min<u64>(top + rows, a.palette.found.len()) {
+            let c = a.palette.all[a.palette.found[r]]
+            let on = r == a.palette.at
+            v.row(width: .Fill, height: .fixed(1), gap: 1, background: if on { th.selected } else { ui.tokens.PackedColor.default() }) { v =>
+                v.text(c.title, width: .Fill, height: .fixed(1), foreground: th.text.foreground, bold: on)
+                v.text(c.keys, height: .fixed(1), foreground: th.quiet.foreground)
+            }
+        }
+    }
+}
+
+priv fn draw_bottom(mut a: App, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    if a.quitting {
+        v.text(" プロセスを停止しています…  もう一度 q を押すと強制終了します", foreground: th.warn.foreground, height: .fixed(1), width: .Fill)
+    } else if a.mode == Mode.Search {
+        v.row(width: .Fill, height: .fixed(1), gap: 1, padding: .x(1)) { v =>
+            v.text("検索", foreground: th.accent.foreground, bold: true, height: .fixed(1))
+            v.text("${a.search.text()}▏", width: .Fill, height: .fixed(1), foreground: th.text.foreground)
+            v.text("Enter 確定  Esc 取消", height: .fixed(1), foreground: th.quiet.foreground)
+        }
+    } else if !a.flash.is_empty() {
+        v.text(" ${a.flash}", foreground: th.accent.foreground, height: .fixed(1), width: .Fill)
+    } else {
+        tui.kit.key_hints(mut v, "hints", [
+            tui.kit.KeyHint { key: "s", label: "起動/停止" },
+            tui.kit.KeyHint { key: "r", label: "再起動" },
+            tui.kit.KeyHint { key: "/", label: "検索" },
+            tui.kit.KeyHint { key: "^p", label: "操作を探す" },
+            tui.kit.KeyHint { key: "?", label: "キー操作" },
+            tui.kit.KeyHint { key: "q", label: "終了" },
+        ])
     }
 }
 
@@ -286,17 +492,8 @@ pub fn App.draw(mut a: App, mut v: tui.View<Msg>) {
             v.divider(axis: .Vertical, foreground: th.border)
             draw_log(a, mut v)
         }
-        if a.quitting {
-            v.text(" プロセスを停止しています…  もう一度 q を押すと強制終了します", foreground: th.warn.foreground, height: .fixed(1), width: .Fill)
-        } else {
-            tui.kit.key_hints(mut v, "hints", [
-                tui.kit.KeyHint { key: "s", label: "起動/停止" },
-                tui.kit.KeyHint { key: "r", label: "再起動" },
-                tui.kit.KeyHint { key: "S X R", label: "一括" },
-                tui.kit.KeyHint { key: "?", label: "キー操作" },
-                tui.kit.KeyHint { key: "q", label: "終了" },
-            ])
-        }
+        draw_bottom(mut a, mut v)
     }
-    if a.help { draw_help(mut v) }
+    if a.mode == Mode.Help { draw_help(a, mut v) }
+    if a.mode == Mode.Palette { draw_palette(mut a, mut v) }
 }

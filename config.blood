@@ -6,6 +6,32 @@ pub struct EnvVar {
     pub value: str,
 }
 
+/// 準備完了とみなす条件。
+pub enum Ready {
+    /// 起動した時点で完了。
+    Started,
+    /// 127.0.0.1 か ::1 のポートに接続できる。
+    Port(u16),
+    /// 2xx を返す。
+    Http { host: str, port: u16, path: str },
+    /// 出力にこの文字列が出る。
+    Log(str),
+    /// このコマンドが終了コード 0 を返す。
+    Command(str),
+    /// 自分が終了コード 0 で終わる。
+    Exit,
+}
+
+@derive(Copy, Eq, Show)
+pub enum RestartMode { Never, OnFailure, Always }
+
+pub struct WatchSpec {
+    /// 監視するフォルダ。プロセスの `cwd` を基準に解決済み。
+    pub paths: Vec<str>,
+    /// .gitignore と同じ書き方の除外指定。
+    pub ignore: Vec<str> = [],
+}
+
 /// 設定ファイルに書かれた1つのプロセス。`cwd` は設定ファイルの場所を基準に解決済み。
 pub struct ProcSpec {
     pub name: str,
@@ -13,6 +39,24 @@ pub struct ProcSpec {
     pub cwd: str,
     pub autostart: bool = true,
     pub env: Vec<EnvVar> = [],
+    pub ready: Ready = .Started,
+    pub ready_timeout_ns: u64 = READY_TIMEOUT_NS,
+    /// 先に準備完了になるべきプロセスの番号。
+    pub deps: Vec<u64> = [],
+    pub restart: RestartMode = .Never,
+    pub watch: Option<WatchSpec> = .None,
+}
+
+/// 準備完了を待つ時間の既定値。
+pub const READY_TIMEOUT_NS: u64 = 60_000_000_000
+
+/// 設定ファイル全体。
+pub struct Config {
+    pub procs: Vec<ProcSpec>,
+    /// 設定ファイルのあるフォルダ。
+    pub base_dir: str,
+    /// ログを常に書き出すフォルダ。
+    pub log_dir: Option<str> = .None,
 }
 
 @derive(Show)
@@ -45,25 +89,151 @@ priv fn parse_env(v: toml.Value, at: str) -> Vec<EnvVar> fails { ConfigError } {
     out
 }
 
-priv fn parse_process(v: toml.Value, nth: u64, base_dir: str) -> ProcSpec fails { ConfigError } {
-    let at = "process[$nth]"
-    let spec = ProcSpec { name: "", command: "", cwd: base_dir.clone() }
+priv fn want_strs(v: toml.Value, at: str) -> Vec<str> fails { ConfigError } {
+    let out: Vec<str> = []
+    match v {
+        .Array(items) => { for i in 0..items.len() { out.push(want_str(items[i], "$at[${i + 1}]")?) } }
+        _ => fail bad("$at は [\"値\", …] の形で書いてください"),
+    }
+    out
+}
+
+priv fn want_port(v: toml.Value, at: str) -> u16 fails { ConfigError } {
+    match v {
+        .Int(n) => if n >= 1 && n <= 65535 { n.to_u16() } else { fail bad("$at は 1〜65535 で書いてください") },
+        _ => fail bad("$at は 1〜65535 の数で書いてください"),
+    }
+}
+
+/// `http://host:port/path` を分ける。
+pub fn split_http_url(url: str, at: str) -> (str, u16, str) fails { ConfigError } {
+    if !url.starts_with("http://") { fail bad("$at は http:// で始めてください") }
+    let rest = url[7..url.len()]
+    let slash = rest.find("/") ?? rest.len()
+    let authority = rest[0..slash]
+    let path = if slash < rest.len() { rest[slash..rest.len()] } else { "/" }
+    for c in std.bytes.of_str(url) { if c <= 0x20u8 || c == 0x7Fu8 { fail bad("$at に空白や制御文字は使えません") } }
+    if authority.contains("@") { fail bad("$at にユーザー名やパスワードは書けません") }
+    let host = authority
+    let port: u16 = 80
+    let colon: Option<u64> = try { .Some(authority.rfind(":")?) } catch { std.NotFound { .. } => .None }
+    // [::1] のコロンはポートの区切りではない。
+    if colon is .Some(c) && !authority.ends_with("]") {
+        host = authority[0..c]
+        let n = std.num.parse_u64(authority[c + 1..authority.len()]) catch {
+            _ => fail bad("$at のポート番号が正しくありません"),
+        }
+        if n < 1 || n > 65535 { fail bad("$at のポート番号は 1〜65535 で書いてください") }
+        port = n.to_u16()
+    }
+    if host.is_empty() { fail bad("$at にホスト名がありません") }
+    (host.clone(), port, path.clone())
+}
+
+pub fn is_loopback(host: str) -> bool {
+    host == "localhost" || host == "127.0.0.1" || host == "[::1]"
+}
+
+priv fn parse_ready(v: toml.Value, at: str, mut spec: ProcSpec) fails { ConfigError } {
+    let shape = "$at は { port = 5432 } のように、port, http, log, command, exit のどれか1つで書いてください"
+    let kinds: u64 = 0
+    match v {
+        .Table(entries) => {
+            for e in entries {
+                let here = "$at.${e.key}"
+                if e.key == "timeout" {
+                    match e.value {
+                        .Int(n) => {
+                            if n < 1 || n > 3600 { fail bad("$here は 1〜3600（秒）で書いてください") }
+                            spec.ready_timeout_ns = n.to_u64() * 1_000_000_000
+                        }
+                        _ => fail bad("$here は 1〜3600（秒）で書いてください"),
+                    }
+                    continue
+                }
+                kinds += 1
+                match e.key {
+                    "port" => { spec.ready = .Port(want_port(e.value, here)?) }
+                    "http" => {
+                        let (host, port, path) = split_http_url(want_str(e.value, here)?, here)?
+                        if !is_loopback(host) { fail bad("$here はこの端末のアドレス（localhost, 127.0.0.1, [::1]）で書いてください") }
+                        spec.ready = .Http { host, port, path }
+                    }
+                    "log" => {
+                        let text = want_str(e.value, here)?
+                        if text.is_empty() { fail bad("$here が空です") }
+                        spec.ready = .Log(text)
+                    }
+                    "command" => {
+                        let text = want_str(e.value, here)?
+                        if text.trim().is_empty() { fail bad("$here が空です") }
+                        spec.ready = .Command(text)
+                    }
+                    "exit" => {
+                        if !(e.value is .Bool(true)) { fail bad("$here は true で書いてください") }
+                        spec.ready = .Exit
+                    }
+                    _ => fail bad(shape),
+                }
+            }
+        }
+        _ => fail bad(shape),
+    }
+    if kinds != 1 { fail bad(shape) }
+}
+
+priv fn parse_watch(v: toml.Value, at: str, cwd: str) -> WatchSpec fails { ConfigError } {
+    let out = WatchSpec { paths: [] }
     match v {
         .Table(entries) => {
             for e in entries {
                 let here = "$at.${e.key}"
                 match e.key {
+                    "paths" => { for p in want_strs(e.value, here)? { out.paths.push(std.path.join(cwd, p)) } }
+                    "ignore" => { out.ignore = want_strs(e.value, here)? }
+                    _ => fail bad("$here は知らない項目です（使えるのは paths, ignore）"),
+                }
+            }
+        }
+        _ => fail bad("$at は { paths = [\"src\"] } の形で書いてください"),
+    }
+    if out.paths.is_empty() { fail bad("$at に paths がありません") }
+    out
+}
+
+/// 設定に書かれたままの1プロセス。名前の参照は、全部読んでから番号にする。
+priv struct Draft {
+    spec: ProcSpec,
+    depends_on: Vec<str> = [],
+}
+
+priv fn parse_process(v: toml.Value, nth: u64, base_dir: str) -> Draft fails { ConfigError } {
+    let at = "process[$nth]"
+    let spec = ProcSpec { name: "", command: "", cwd: base_dir.clone() }
+    let depends_on: Vec<str> = []
+    match v {
+        .Table(entries) => {
+            for e in entries { if e.key == "cwd" { spec.cwd = std.path.join(base_dir, want_str(e.value, "$at.cwd")?) } }
+            for e in entries {
+                let here = "$at.${e.key}"
+                match e.key {
                     "name" => { spec.name = want_str(e.value, here)?.trim().clone() }
                     "command" => { spec.command = want_str(e.value, here)?.trim().clone() }
-                    "cwd" => { spec.cwd = std.path.join(base_dir, want_str(e.value, here)?) }
-                    "autostart" => {
-                        match e.value {
-                            .Bool(b) => { spec.autostart = b }
-                            _ => fail bad("$here は true か false で書いてください"),
+                    "cwd" => {}
+                    "autostart" => { spec.autostart = want_bool(e.value, here)? }
+                    "env" => { spec.env = parse_env(e.value, here)? }
+                    "ready" => parse_ready(e.value, here, mut spec)?,
+                    "depends_on" => { depends_on = want_strs(e.value, here)? }
+                    "restart" => {
+                        spec.restart = match want_str(e.value, here)? {
+                            "never" => RestartMode.Never,
+                            "on-failure" => RestartMode.OnFailure,
+                            "always" => RestartMode.Always,
+                            _ => fail bad("$here は \"never\", \"on-failure\", \"always\" のどれかで書いてください"),
                         }
                     }
-                    "env" => { spec.env = parse_env(e.value, here)? }
-                    _ => fail bad("$here は知らない項目です（使えるのは name, command, cwd, autostart, env）"),
+                    "watch" => { spec.watch = .Some(parse_watch(e.value, here, spec.cwd)?) }
+                    _ => fail bad("$here は知らない項目です（使えるのは name, command, cwd, autostart, env, ready, depends_on, restart, watch）"),
                 }
             }
         }
@@ -71,37 +241,107 @@ priv fn parse_process(v: toml.Value, nth: u64, base_dir: str) -> ProcSpec fails 
     }
     if spec.name.is_empty() { fail bad("$at に name がありません") }
     if spec.command.is_empty() { fail bad("$at（${spec.name}）に command がありません") }
-    spec
+    if spec.ready is .Exit && spec.restart == RestartMode.Always {
+        fail bad("$at（${spec.name}）: ready = { exit = true } と restart = \"always\" は一緒に使えません")
+    }
+    Draft { spec: move spec, depends_on: move depends_on }
 }
 
-/// `text` を検証して、書かれた順のプロセス一覧を返す。
-pub fn parse_config(text: str, base_dir: str) -> Vec<ProcSpec> fails { ConfigError } {
+priv fn want_bool(v: toml.Value, at: str) -> bool fails { ConfigError } {
+    match v {
+        .Bool(b) => b,
+        _ => fail bad("$at は true か false で書いてください"),
+    }
+}
+
+/// `depends_on` の名前を番号にし、循環がないことを確かめる。
+priv fn link_deps(move drafts: Vec<Draft>) -> Vec<ProcSpec> fails { ConfigError } {
+    let specs: Vec<ProcSpec> = []
+    for d in drafts {
+        let spec = d.spec.clone()
+        for name in d.depends_on {
+            let found: Option<u64> = .None
+            for j in 0..drafts.len() { if drafts[j].spec.name == name { found = .Some(j) } }
+            match found {
+                .Some(j) => { if !spec.deps.contains(j) { spec.deps.push(j) } }
+                .None => fail bad("${spec.name} の depends_on にある $name は [[process]] にありません"),
+            }
+        }
+        specs.push(move spec)
+    }
+    // 依存先がすべて済んだものから順に消し込む。1つも消えなくなったら、残りは循環している。
+    let done = Vec.filled<bool>(specs.len(), false)
+    let left = specs.len()
+    while left > 0 {
+        let before = left
+        for i in 0..specs.len() {
+            if done[i] { continue }
+            let free = true
+            for d in specs[i].deps { if !done[d] { free = false } }
+            if free { done[i] = true; left -= 1 }
+        }
+        if left == before {
+            let names = ""
+            for i in 0..specs.len() {
+                if !done[i] {
+                    if !names.is_empty() { names.push(", ") }
+                    names.push(specs[i].name)
+                }
+            }
+            fail bad("depends_on が循環しているため起動順を決められません: $names")
+        }
+    }
+    specs
+}
+
+priv fn parse_log(v: toml.Value, base_dir: str) -> str fails { ConfigError } {
+    let dir = ""
+    match v {
+        .Table(entries) => {
+            for e in entries {
+                if e.key != "log_dir" { fail bad("log.${e.key} は知らない項目です（使えるのは log_dir）") }
+                dir = want_str(e.value, "log.log_dir")?
+            }
+        }
+        _ => fail bad("log は [log] の形で書いてください"),
+    }
+    if dir.is_empty() { fail bad("[log] に log_dir がありません") }
+    std.path.join(base_dir, dir)
+}
+
+/// `text` を検証して読み込む。プロセスは書かれた順。
+pub fn parse_config(text: str, base_dir: str) -> Config fails { ConfigError } {
     let doc = toml.parse(text) catch {
         toml.Error { line, col, msg, .. } => fail bad("${line}行${col}列: $msg"),
     }
-    let specs: Vec<ProcSpec> = []
+    let drafts: Vec<Draft> = []
+    let cfg = Config { procs: [], base_dir: base_dir.clone() }
     match doc {
         .Table(entries) => {
             for e in entries {
-                if e.key != "process" {
-                    fail bad("${e.key} は知らない項目です（使えるのは [[process]]）")
-                }
-                match e.value {
-                    .Array(items) => {
-                        for i in 0..items.len() {
-                            let spec = parse_process(items[i], i + 1, base_dir)?
-                            for s in specs {
-                                if s.name == spec.name { fail bad("name が重複しています: ${spec.name}") }
+                match e.key {
+                    "process" => {
+                        match e.value {
+                            .Array(items) => {
+                                for i in 0..items.len() {
+                                    let d = parse_process(items[i], i + 1, base_dir)?
+                                    for other in drafts {
+                                        if other.spec.name == d.spec.name { fail bad("name が重複しています: ${d.spec.name}") }
+                                    }
+                                    drafts.push(move d)
+                                }
                             }
-                            specs.push(move spec)
+                            _ => fail bad("process は [[process]] の形で書いてください"),
                         }
                     }
-                    _ => fail bad("process は [[process]] の形で書いてください"),
+                    "log" => { cfg.log_dir = .Some(parse_log(e.value, base_dir)?) }
+                    _ => fail bad("${e.key} は知らない項目です（使えるのは [[process]], [log]）"),
                 }
             }
         }
         _ => {}
     }
-    if specs.is_empty() { fail bad("[[process]] が1つもありません") }
-    specs
+    if drafts.is_empty() { fail bad("[[process]] が1つもありません") }
+    cfg.procs = link_deps(move drafts)?
+    cfg
 }

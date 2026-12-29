@@ -1,0 +1,145 @@
+/// CPU、メモリ、待受ポートの取得。プロセスごとではなく、まとめて1回だけ調べる。
+namespace devdeck
+
+priv const PS_EVERY_NS: u64 = 2_000_000_000
+/// `lsof` は重いので、`ps` の何回かに1回だけ動かす。
+priv const LSOF_EVERY: u64 = 3
+priv const STATS_TIMEOUT_NS: u64 = 5_000_000_000
+
+/// `ps` の1行。
+@derive(Copy, Eq, Show)
+pub struct PsRow {
+    pub pid: u32,
+    pub ppid: u32,
+    pub pgid: u32,
+    /// CPU使用率の10倍。
+    pub cpu10: u64,
+    pub rss_kb: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct PortRow {
+    pub pid: u32,
+    pub port: u16,
+}
+
+/// 1プロセス分の合計。
+@derive(Copy, Eq, Show)
+pub struct Usage {
+    pub cpu10: u64,
+    pub rss_kb: u64,
+}
+
+priv fn num(s: str) -> Option<u64> { try { .Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None } }
+
+/// `12.3` を 123 にする。
+priv fn tenths(s: str) -> Option<u64> {
+    let dot = s.find(".") ?? s.len()
+    let whole = num(s[0..dot])?
+    let frac = if dot + 1 < s.len() { num(s[dot + 1..dot + 2])? } else { 0 }
+    .Some(whole * 10 + frac)
+}
+
+priv fn ps_row(line: str) -> Option<PsRow> {
+    let f = std.text.split_whitespace(line)
+    if f.len() < 5 { return .None }
+    .Some(PsRow {
+        pid: num(f[0])?.to_u32(),
+        ppid: num(f[1])?.to_u32(),
+        pgid: num(f[2])?.to_u32(),
+        cpu10: tenths(f[3])?,
+        rss_kb: num(f[4])?,
+    })
+}
+
+/// 読めない行は飛ばす。
+pub fn parse_ps(text: str) -> Vec<PsRow> {
+    let out: Vec<PsRow> = []
+    for line in std.text.lines(text) { if ps_row(line) is .Some(r) { out.push(r) } }
+    out
+}
+
+/// `lsof -Fpn` の `p123` と `n*:8080` の組を読む。
+pub fn parse_lsof(text: str) -> Vec<PortRow> {
+    let out: Vec<PortRow> = []
+    let pid: u32 = 0
+    for line in std.text.lines(text) {
+        if line.starts_with("p") {
+            pid = (num(line[1..line.len()]) ?? 0).to_u32()
+        } else if line.starts_with("n") && pid != 0 {
+            let colon = line.rfind(":") catch { std.NotFound { .. } => continue }
+            if num(line[colon + 1..line.len()]) is .Some(port) && port >= 1 && port <= 65535 {
+                let row = PortRow { pid, port: port.to_u16() }
+                if !out.contains(row) { out.push(row) }
+            }
+        }
+    }
+    out
+}
+
+/// `pid` のプロセスグループと、その子孫の番号。別のグループに移った子孫も含める。
+pub fn family(rows: Vec<PsRow>, pid: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for r in rows { if r.pid == pid || r.pgid == pid { out.push(r.pid) } }
+    let grew = !out.is_empty()
+    while grew {
+        grew = false
+        for r in rows {
+            if out.contains(r.ppid) && !out.contains(r.pid) { out.push(r.pid); grew = true }
+        }
+    }
+    out
+}
+
+pub fn usage_of(rows: Vec<PsRow>, members: Vec<u32>) -> Option<Usage> {
+    if members.is_empty() { return .None }
+    let u = Usage { cpu10: 0, rss_kb: 0 }
+    for r in rows {
+        if members.contains(r.pid) { u.cpu10 += r.cpu10; u.rss_kb += r.rss_kb }
+    }
+    .Some(u)
+}
+
+pub fn ports_of(rows: Vec<PortRow>, members: Vec<u32>) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for r in rows { if members.contains(r.pid) && !out.contains(r.port) { out.push(r.port) } }
+    out.sort()
+    out
+}
+
+pub fn size_text(kb: u64) -> str {
+    if kb < 1024 { return "${kb}K" }
+    let mb = kb / 1024
+    if mb < 1024 { return "${mb}M" }
+    "${mb / 1024}.${mb % 1024 * 10 / 1024}G"
+}
+
+priv fn read_ps(stop: std.sync.Channel<u8>) -> Option<Vec<PsRow>> needs { std.sys.Process, std.sys.Clock } {
+    let args: Vec<str> = ["LC_ALL=C", "ps", "-axo", "pid=,ppid=,pgid=,pcpu=,rss="]
+    let o = run_text(std.sys.Command { args, ..std.sys.command("/usr/bin/env") }, STATS_TIMEOUT_NS) { stop.is_closed() }?
+    let rows = parse_ps(o.stdout)
+    if exit_ok(o) && !rows.is_empty() { .Some(move rows) } else { .None }
+}
+
+priv fn read_ports(stop: std.sync.Channel<u8>) -> Option<Vec<PortRow>> needs { std.sys.Process, std.sys.Clock } {
+    let options: Vec<str> = ["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpn"]
+    // macOS の lsof は /usr/sbin にあり、PATH に入っていないことがある。
+    for program in ["lsof", "/usr/sbin/lsof"] {
+        let got = run_text(std.sys.Command { args: options.clone(), ..std.sys.command(program) }, STATS_TIMEOUT_NS) { stop.is_closed() }
+        // 待ち受けが1つもないときは、何も出さずに 1 で終わる。
+        if got is .Some(o) { return .Some(parse_lsof(o.stdout)) }
+        if stop.is_closed() { return .None }
+    }
+    .None
+}
+
+/// 決まった間隔で調べて画面に送る。`stop` が閉じられたら終わる。
+pub fn watch_stats(stop: std.sync.Channel<u8>, out: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.sys.Process, std.sys.Clock, terminal.TermWakeSys } {
+    let turn: u64 = 0
+    while !stop.is_closed() {
+        tell(out, waker, .Table(read_ps(stop)))
+        if turn % LSOF_EVERY == 0 { tell(out, waker, .Ports(read_ports(stop))) }
+        turn += 1
+        let _ = stop.recv_timeout(PS_EVERY_NS)
+    }
+}

@@ -4,8 +4,14 @@ priv fn config_message(text: str) -> str {
     try { let _ = parse_config(text, "/w")?; "" } catch { ConfigError { msg } => msg }
 }
 
+priv fn procs_of(text: str, base: str) -> Vec<ProcSpec> fails { ConfigError } { parse_config(text, base)?.procs.clone() }
+
+priv fn cat(parts: Vec<str>) -> str { let out = ""; for p in parts { out.push(p) }; out }
+
+priv fn named(name: str, extra: str) -> str { "[[process]]\nname = \"$name\"\ncommand = \"x\"\n$extra\n" }
+
 test "parses processes in file order with defaults" {
-    let specs = parse_config("[[process]]\nname = \"web\"\ncommand = \"npm run dev\"\ncwd = \"front\"\nenv = { PORT = \"3000\" }\n\n[[process]]\nname = \"api\"\ncommand = \"go run .\"\nautostart = false\n", "/w")?
+    let specs = procs_of("[[process]]\nname = \"web\"\ncommand = \"npm run dev\"\ncwd = \"front\"\nenv = { PORT = \"3000\" }\n\n[[process]]\nname = \"api\"\ncommand = \"go run .\"\nautostart = false\n", "/w")?
     assert specs.len() == 2
     assert specs[0].name == "web"
     assert specs[0].cwd == "/w/front"
@@ -18,7 +24,7 @@ test "parses processes in file order with defaults" {
 }
 
 test "keeps an absolute cwd" {
-    let specs = parse_config("[[process]]\nname = \"a\"\ncommand = \"x\"\ncwd = \"/srv/a\"\n", "/w")?
+    let specs = procs_of("[[process]]\nname = \"a\"\ncommand = \"x\"\ncwd = \"/srv/a\"\n", "/w")?
     assert specs[0].cwd == "/srv/a"
 }
 
@@ -31,4 +37,46 @@ test "explains what is wrong" {
     assert config_message("[[process]]\nname = \"a\"\ncommand = \"x\"\n[[process]]\nname = \"a\"\ncommand = \"y\"\n").contains("重複")
     assert config_message("[[process]\n").contains("1行")
     assert config_message("title = \"x\"\n").contains("知らない項目")
+}
+
+test "links dependencies and finds cycles" {
+    let specs = procs_of(cat([named("api", "depends_on = [\"db\", \"db\"]"), named("db", "ready = { port = 5432, timeout = 5 }")]), "/w")?
+    assert specs[0].deps == [1u64].to_vec()
+    assert specs[1].ready is .Port(5432)
+    assert specs[1].ready_timeout_ns == 5_000_000_000
+    assert config_message(named("a", "depends_on = [\"nope\"]")).contains("nope")
+    assert config_message(named("a", "depends_on = [\"a\"]")).contains("循環")
+    let ring = config_message(cat([named("a", "depends_on = [\"b\"]"), named("b", "depends_on = [\"a\"]"), named("c", "")]))
+    assert ring.contains("循環") && ring.ends_with("a, b")
+}
+
+test "reads each way to be ready" {
+    let http = procs_of(named("a", "ready = { http = \"http://localhost:8080/health\" }"), "/w")?
+    if http[0].ready is .Http { host, port, path } {
+        assert host == "localhost" && port == 8080 && path == "/health"
+    } else {
+        assert false
+    }
+    assert procs_of(named("a", "ready = { log = \"listening\" }"), "/w")?[0].ready is .Log(_)
+    assert procs_of(named("a", "ready = { command = \"pg_isready\" }"), "/w")?[0].ready is .Command(_)
+    assert procs_of(named("a", "ready = { exit = true }"), "/w")?[0].ready is .Exit
+    for text in ["{}", "{ port = 1, exit = true }", "{ port = 0 }", "{ port = 70000 }", "{ http = \"https://localhost\" }",
+                 "{ http = \"http://example.com/\" }", "{ http = \"http://a@localhost/\" }", "{ log = \"\" }", "{ exit = false }", "3"] {
+        assert config_message(named("a", "ready = $text")).contains("ready")
+    }
+}
+
+test "reads restart, watch and log" {
+    let cfg = parse_config(cat([named("a", "cwd = \"api\"\nrestart = \"on-failure\"\nwatch = { paths = [\"cmd\"], ignore = [\"*.tmp\"] }"), "[log]\nlog_dir = \"logs\"\n"]), "/w")?
+    assert cfg.procs[0].restart == RestartMode.OnFailure
+    if cfg.procs[0].watch is .Some(w) {
+        assert w.paths == ["/w/api/cmd"].to_vec()
+        assert w.ignore == ["*.tmp"].to_vec()
+    } else {
+        assert false
+    }
+    assert (cfg.log_dir ?? "") == "/w/logs"
+    assert config_message(named("a", "restart = \"yes\"")).contains("on-failure")
+    assert config_message(named("a", "watch = { ignore = [] }")).contains("paths")
+    assert config_message(cat([named("a", ""), "[log]\n"])).contains("log_dir")
 }
