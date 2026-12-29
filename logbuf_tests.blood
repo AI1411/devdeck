@@ -88,3 +88,14 @@ test "horizontal scroll cuts by display width" {
     assert out.len() == 1
     assert out[0].text == "本語"
 }
+
+test "wraps styled segments without losing text" {
+    let b = LogBuf.new()
+    b.push(std.bytes.of_str("ab\x1b[31mcd日本\x1b[0mef\n"))
+    let rows = wrap_segs(b.line(0), 5)
+    let text: Vec<str> = []
+    for r in rows { text.push(plain_text(r)) }
+    assert text == ["abcd", "日本e", "f"]
+    assert rows[1][0].style == b.line(0)[1].style
+    assert wrap_segs([], 5).len() == 1 && wrap_segs(b.line(0), 80).len() == 1
+}

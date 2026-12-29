@@ -189,4 +189,37 @@ expect "EXIT=0"
 [ ! -e "$dir/.devdeck/devdeck.sock" ] || fail "MCP のソケットが残っている"
 ask devdeck_status '{}' | grep -q "動いていません" || fail "止まっているときの MCP の答えがおかしい"
 [ "$(left)" = 0 ] || fail "終了した後に子プロセスが残っている"
-echo "ok: 起動順、画面の表示、停止、再起動、検索、監視、Go のテスト、Webhook、巻き戻し、レポート、MCP、プラグイン、後始末"
+
+# 窓を閉じたとき（HUP）と、外から終わるよう頼まれたとき（TERM）。どちらも子プロセスを止めてから終わる。
+# keep は HUP を無視するので、devdeck が止めなければ残る。
+cat >"$dir/hup.toml" <<'TOML'
+[[process]]
+name = "keep"
+command = "trap '' HUP; echo keep-$((40+2)); while :; do sleep 7101.5; done"
+
+[mcp]
+TOML
+gone() {
+    i=0
+    while [ -e "$dir/.devdeck/devdeck.sock" ] || [ "$(left)" != 0 ]; do
+        i=$((i + 1))
+        [ "$i" -lt 150 ] || { echo "失敗: $1、子プロセスかソケットが残っている" >&2; exit 1; }
+        sleep 0.1
+    done
+}
+for how in window TERM; do
+    tmux new-session -d -s "$session-$how" -x 100 -y 30 "cd '$dir' && exec '$bin' -f hup.toml"
+    i=0
+    while ! tmux capture-pane -pt "$session-$how" | grep -q keep-42; do
+        i=$((i + 1))
+        [ "$i" -lt 100 ] || { echo "失敗: $how の確認で devdeck が起動しない" >&2; exit 1; }
+        sleep 0.1
+    done
+    [ "$(left)" != 0 ] || { echo "失敗: $how の確認で子プロセスが見つからない" >&2; exit 1; }
+    case $how in
+        window) tmux kill-session -t "$session-$how" ;;
+        TERM) kill -TERM "$(tmux display-message -pt "$session-$how" '#{pane_pid}')" ;;
+    esac
+    gone "$how で終わった後"
+done
+echo "ok: 起動順、画面の表示、停止、再起動、検索、監視、Go のテスト、Webhook、巻き戻し、レポート、MCP、プラグイン、後始末、窓を閉じたとき"

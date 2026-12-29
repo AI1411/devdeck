@@ -54,6 +54,8 @@ pub fn Deck.apply(mut d: Deck, now: u64, move msg: Msg) -> tui.Action {
         return d.app.apply(move msg)
     }
     let kept = msg.clone()
+    // PostgreSQL は、つながっている相手がいる間は終わらない。止めるものが DB かもしれないので、監視の接続を切る。
+    if msg is .Changed { phase: .Stopping { .. }, .. } && d.app.has(.Db) { d.app.asks.push(.RestDb) }
     let act = d.app.apply(move msg)
     d.history.push(now, slim(d.app, move kept))
     act

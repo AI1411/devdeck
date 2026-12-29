@@ -108,4 +108,27 @@ kill -STOP "$frozen"
 expect "返事がありません"
 kill -CONT "$frozen"
 close_deck
-echo "ok: ロック待ちの原因、実行中のクエリ、切断と再接続、権限不足、固まった相手"
+
+# PostgreSQL を devdeck から動かす。監視の接続が残っていると、終了を待ち続けて強制終了になる。
+for p in $clients; do kill "$p" 2>/dev/null || true; done
+as_pg "$pg/pg_ctl" -D "$dir/data" -m immediate -w stop >/dev/null
+run=""
+[ "$(id -u)" != 0 ] || run="runuser -u postgres --"
+cat >"$dir/devdeck.toml" <<TOML
+[[process]]
+name = "pg"
+command = "exec $run $pg/postgres -D $dir/data -p $port -c listen_addresses=127.0.0.1 -c unix_socket_directories=''"
+ready = { port = $port }
+
+[log]
+log_dir = "logs"
+
+[db]
+url_env = "SMOKE_DB"
+TOML
+open_deck owner
+expect "2秒ごとに更新"
+close_deck
+grep -q "database system is shut down" "$dir/logs/pg.log" || { cat "$dir/logs/pg.log" >&2; fail "PostgreSQL が正常に終わっていない"; }
+! grep -q "強制終了" "$dir/logs/pg.log" || fail "PostgreSQL を強制終了している"
+echo "ok: ロック待ちの原因、実行中のクエリ、切断と再接続、権限不足、固まった相手、PostgreSQL の正常な終了"
