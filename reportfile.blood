@@ -1,0 +1,38 @@
+/// 障害レポートをファイルに書き出す。
+namespace devdeck
+
+/// `text` の中の `mark` を `with` に置き換えて `out` に足す。`mark` は1か所だけにある。
+priv fn push_filled(mut out: std.bytes.Bytes, text: str, mark: str, with: str) -> str {
+    let at = text.find(mark) ?? text.len()
+    out.push_str(text[0..at])
+    out.push_str(with)
+    text[std.num.min<u64>(at + mark.len(), text.len())..text.len()].clone()
+}
+
+/// 1つの HTML にする。
+pub fn report_page(d: Deck, now: u64) -> std.bytes.Bytes {
+    let page = std.enc.base64_decode_vec(std.bytes.of_str(REPORT_PAGE), .Standard) catch { std.Malformed { .. } => [] }
+    let packed = std.compress.gzip.compress(d.encode(now).view_of())
+    let out = std.bytes.Bytes.with_capacity(page.len() + PLAYER_WASM.len() + packed.len() * 2)
+    let rest = push_filled(mut out, std.text.from_utf8_lossy(page), "@@PLAYER@@", PLAYER_WASM)
+    rest = push_filled(mut out, rest, "@@RECORD@@", std.enc.base64_str(packed, .Standard))
+    out.push_str(rest)
+    out
+}
+
+/// 本人だけが読めるファイルに書き、場所を返す。
+pub fn save_report(d: Deck, now: u64, dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    private_dir(dir)?
+    let at = std.time.utc(std.time.Timestamp { ns: now.to_i64() + d.offset_ns })
+    let stem = std.time.format_civil(at, "%Y%m%d-%H%M%S")
+    let data = report_page(d, now)
+    let n: u64 = 1
+    loop {
+        let path = std.path.join(dir, if n == 1 { "$stem.html" } else { "$stem-$n.html" })
+        if !std.sys.Fs.exists(path)? {
+            write_part(path, data)?
+            return path
+        }
+        n += 1
+    }
+}

@@ -142,13 +142,13 @@ priv fn save_log(p: ProcView, nth: u64, dir: str) -> str needs { std.sys.Clock, 
 priv fn hook_dir(base_dir: str) -> str { std.path.join(base_dir, ".devdeck/webhooks") }
 
 /// 画面が頼んだ仕事を行う。
-priv fn do_asks(mut a: App, base_dir: str, tests: std.sync.Channel<TestCmd>, replays: std.sync.Channel<str>) needs { std.sys.Clock, std.sys.Fs } {
-    let asks = std.mem.take(mut a.asks)
+priv fn do_asks(mut d: Deck, base_dir: str, tests: std.sync.Channel<TestCmd>, replays: std.sync.Channel<str>) needs { std.sys.Clock, std.sys.Fs } {
+    let asks = std.mem.take(mut d.app.asks)
     for ask in asks {
         match ask {
             .SaveLog(i) => {
                 let dir = std.path.join(base_dir, ".devdeck/logs")
-                a.flash = try { "保存しました: ${save_log(a.procs[i], i, dir)?}" } catch {
+                d.app.flash = try { "保存しました: ${save_log(d.app.procs[i], i, dir)?}" } catch {
                     std.sys.IoError { kind, .. } => "$dir に保存できません: ${io_text(kind)}",
                 }
             }
@@ -156,6 +156,12 @@ priv fn do_asks(mut a: App, base_dir: str, tests: std.sync.Channel<TestCmd>, rep
             .Test(cmd) => { let _ = tests.send(cmd.clone()) }
             // 画面の側で済んでいる。
             .Rewind => {}
+            .Report => {
+                let dir = std.path.join(base_dir, ".devdeck/reports")
+                d.app.flash = try { "書き出しました（ログ、SQL、Webhook の本文を含みます）: ${save_report(d, std.sys.Clock.now(), dir)?}" } catch {
+                    std.sys.IoError { kind, .. } => "$dir に書き出せません: ${io_text(kind)}",
+                }
+            }
         }
     }
 }
@@ -250,7 +256,7 @@ priv fn run_deck(file: str, cfg: Config) -> u8 needs {
             { mut d, move msg => d.apply(std.sys.Clock.now(), move msg) },
             { mut d, ev, raw =>
                 let act = d.on_event(std.sys.Clock.now(), ev, raw, cmds)
-                do_asks(mut d.app, cfg.base_dir, tests, replays)
+                do_asks(mut d, cfg.base_dir, tests, replays)
                 kick.wake()
                 act
             },
