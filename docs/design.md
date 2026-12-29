@@ -37,6 +37,7 @@
 | `testview.blood` | テストのタブの描画と操作 |
 | `hookhttp.blood` | Webhook の要求の読み取り、保存の形、再送する要求の組み立て |
 | `hooks.blood` | Webhook の受信、保存、再送 |
+| `breaker.blood` | アプリが壊れる Webhook の並びを探し、短くする |
 | `hookview.blood` | Webhook のタブの描画と操作 |
 | `dbstat.blood` | PostgreSQL の読み取り、待ち関係の木、再接続 |
 | `dbview.blood` | DB のタブの描画と操作 |
@@ -340,7 +341,9 @@ Host、Content-Length、Connection、Transfer-Encoding は送信時に作り直�
 
 **アプリが壊れる Webhook の最小の並びを探す**　先行要件　R21
 
-並びは `std.Tape` から作り、縮める処理は標準の `std.tape.ShrinkCursor` に任せる。1回ごとに `reset` のコマンドでアプリの状態を戻し、`check` のコマンドで結果を確かめる。どちらも省けるが、`reset` がないと前の回の影響が残ることを画面に出す。
+並びは `std.Tape` から作り、縮める処理は標準の `std.tape.ShrinkCursor` に任せる。1回ごとに `reset` のコマンドでアプリの状態を戻し、`check` のコマンドで結果を確かめる。どちらも省けるが、`reset` がないと前の回の影響が残るので、最後に3回送り直して何回壊れたかを画面に出す。
+
+使うのは、選んだものとその前の合わせて6件まで、1つの並びは8件まで。最初に、届いた順、重複、同時の重複、逆順を試し、その後は無作為に作る。探すのに80通り、短くするのを含めて200通りか5分を上限にする。同じ並びは二度送らない。毎回、`reset` の後にアプリへつながるのを待ってから送るので、落ちて再起動するアプリでも続けられる。
 
 [受け入れテストの条件](requirements.md#r26)
 
