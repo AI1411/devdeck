@@ -1,0 +1,236 @@
+/// Webhook の読み取り、保存、表示、再送を確かめる。
+namespace devdeck
+
+priv fn head_status(raw: str) -> u64 {
+    try { let _ = parse_hook_head(std.bytes.of_str(raw))?; 0 } catch { BadRequest { status } => status }
+}
+
+test "reads a request head and refuses ambiguous ones" {
+    let h = parse_hook_head(std.bytes.of_str("PURGE /a?b=%20c HTTP/1.1\r\nHost: x\r\nX-Sig:  a b \r\nx-sig: 2\r\nContent-Length: 3\r\n\r\n"))?
+    assert h.method == "PURGE" && h.target == "/a?b=%20c" && h.length is .Some(3)
+    assert h.headers.len() == 4 && h.headers[1] == HookHeader { name: "X-Sig", value: b"a b".to_vec() }
+    assert head_status("GET / HTTP/2\r\n\r\n") == 400
+    assert head_status("GET  HTTP/1.1\r\n\r\n") == 400
+    assert head_status("GET / HTTP/1.1\r\nA: 1\r\n B: folded\r\n\r\n") == 400
+    assert head_status("GET / HTTP/1.1\nA: 1\r\n\r\n") == 400
+    assert head_status("GET / HTTP/1.1\r\nA : 1\r\n\r\n") == 400
+    assert head_status("GET / HTTP/1.1\r\nA: 1\rB: 2\r\n\r\n") == 400
+    assert head_status("P / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n") == 400
+    assert head_status("P / HTTP/1.1\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n") == 400
+    assert head_status("P / HTTP/1.1\r\nContent-Length: +1\r\n\r\n") == 400
+    assert head_status("P / HTTP/1.1\r\nContent-Length: 99999999999999999999999\r\n\r\n") == 413
+    assert head_status("P / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n") == 501
+}
+
+test "reads a chunked body in any pieces" {
+    let raw = std.bytes.of_str("5\r\nhello\r\nA;x=1\r\n, 0\r\nworld\r\n0\r\nX: y\r\n\r\n")
+    for step in 1u64..9 {
+        let c = Chunks.new(0)
+        let n: u64 = 0
+        while n < raw.len() {
+            n = std.num.min<u64>(n + step, raw.len())
+            c.feed(raw.view_of()[0..n])?
+        }
+        assert c.done && c.body.view_of().to_vec() == b"hello, 0\r\nworld".to_vec()
+    }
+}
+
+test "keeps a record byte for byte and rejects damaged files" {
+    let r = HookRecord { id: "1-0", raw_head: b"POST / HTTP/1.1\r\n\r\n".to_vec(), body: [0u8, 10u8, 255u8] }
+    let raw = r.encode()
+    assert HookRecord.decode("1-0", raw.view_of()) is .Some(back) && back == r
+    assert HookRecord.decode("1-0", raw.view_of()[0..raw.len() - 1]) is .None
+    assert HookRecord.decode("1-0", b"devdeck-webhook 1 99999999999999999999 1\nx") is .None
+    assert HookRecord.decode("1-0", b"") is .None
+}
+
+test "builds the request to send again" {
+    let raw = "POST http://pub.example/hook?x=1 HTTP/1.1\r\nHost: pub.example\r\nX-Sig: abc\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\nX-Sig: def\r\n\r\n"
+    let h = parse_hook_head(std.bytes.of_str(raw))?
+    let text = std.text.from_utf8_lossy(replay_request(h, b"hi", "127.0.0.1", 8080).view_of())
+    assert text == "POST /hook?x=1 HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nX-Sig: abc\r\nX-Sig: def\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi"
+    assert final_status(b"HTTP/1.1 103 Early Hints\r\nA: b\r\n\r\nHTTP/1.1 502 Bad\r\n") is .Some(502)
+    assert final_status(b"HTTP/1.1 100 Continue\r\n\r\n") is .None
+}
+
+test "shows bodies safely" {
+    assert body_lines(b"{\"b\":[1,2],\"a\":\"\\u001b[31m\"}").len() > 4
+    assert body_lines(b"{\"broken\": ") == ["{\"broken\": "].to_vec()
+    for line in body_lines([27u8, 93u8, 48u8, 59u8, 120u8, 7u8, 0u8, 255u8, 65u8]) { assert !line.contains("\x1b") && !line.contains("\x07") }
+    let out: Vec<str> = []
+    wrap_line("日本語abcd", 5, mut out)
+    assert out == ["日本", "語abc", "d"].to_vec()
+}
+
+test "hides secrets until asked and keeps the selection" {
+    let a = App.new("devdeck.toml", [ProcSpec { name: "api", command: "x", cwd: "/" }].to_vec())
+    a.hooks = HooksView.new(.Some(HookSpec { port: 4010, forward: .Some(("127.0.0.1", 8080)) }))
+    let cmds = std.sync.Channel.new<Cmd>(0)
+    defer std.sync.Channel.release(move cmds)
+    let arrive: Vec<HookMsg> = []
+    for i in 0u64..3 {
+        let raw = "POST /n$i HTTP/1.1\r\nAuthorization: Bearer hunter2\r\nX-Hub-Signature-256: sha\r\nX-Plain: shown\r\n\r\n"
+        arrive.push(.Arrived {
+            item: HookItem { id: "$i-0", at: "12-29 10:00:0$i", method: "POST", target: "/n$i", size: 2 },
+            record: HookRecord { id: "$i-0", raw_head: std.bytes.of_str(raw), body: b"{}".to_vec() },
+        })
+    }
+    for m in move arrive { let _ = a.apply(.Hook(move m)) }
+    let t = tui.TestApp.new<Msg>(100, 24)
+    t.draw { mut v => a.draw(mut v) }
+    assert t.row(0).contains("3 Webhook +3")
+    let _ = a.on_event(tap('3'), b"", cmds)
+    t.draw { mut v => a.draw(mut v) }
+    assert t.contains("POST /n2") && t.contains("X-Plain: shown") && !t.contains("hunter2") && !t.contains(": sha")
+    let _ = a.on_event(tap('v'), b"", cmds)
+    t.draw { mut v => a.draw(mut v) }
+    assert t.contains("hunter2") && !t.row(0).contains("+3")
+    let _ = a.on_event(tap('r'), b"", cmds)
+    assert a.asks.len() == 1 && a.asks[0] is .Replay(id) && id == "2-0"
+    let _ = a.apply(.Hook(.Sent { id: "2-0", how: .Done { status: 500, ms: 12 } }))
+    // 古いものを選んでいる間は、新しく届いても選択は動かない。
+    let _ = a.on_event(tap('j'), b"", cmds)
+    let _ = a.apply(.Hook(.Loaded([])))
+    assert a.hooks.sel == "1-0"
+}
+
+/// `port` へ `raw` を送り、返事をすべて読む。
+priv fn exchange(port: u16, raw: [u8]) -> str needs { std.sys.Net } {
+    try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(timespec(1_000_000_000)))?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, raw)?
+        let got = std.bytes.Bytes.new()
+        while std.sys.Net.recv(fd, mut got)? > 0 {}
+        std.text.from_utf8_lossy(got.view_of())
+    } catch { std.sys.IoError { kind, .. } => io_text(kind) }
+}
+
+priv fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move l)
+    std.sys.Net.local_port(l)?
+}
+
+/// 次の Webhook の知らせ。
+priv fn next_hook(inbox: std.sync.Channel<Msg>) -> Option<HookMsg> {
+    while true {
+        match inbox.recv_timeout(5_000_000_000) {
+            .Ok(m) => match move m { .Hook(h) => return .Some(move h), _ => {} },
+            .Err(_) => return .None,
+        }
+    }
+    .None
+}
+
+test "receives, stores and sends again over real sockets" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys } {
+        in_temp("hook") { dir =>
+            let wake = terminal.WakeChannel.open()
+            defer terminal.WakeChannel.close(move wake)
+            let ui = wake.waker()
+            let stop = std.sync.Channel.new<u8>(0)
+            defer std.sync.Channel.release(move stop)
+            let replays = std.sync.Channel.new<str>(0)
+            defer std.sync.Channel.release(move replays)
+            let inbox = std.sync.Channel.new<Msg>(0)
+            defer std.sync.Channel.release(move inbox)
+            let port = free_port()?
+            // 相手のアプリも同じ受信の仕組みで代用する。届いた内容をそのまま調べられる。
+            let app_port = free_port()?
+            let app_box = std.sync.Channel.new<Msg>(0)
+            defer std.sync.Channel.release(move app_box)
+            let nothing = std.sync.Channel.new<str>(0)
+            defer std.sync.Channel.release(move nothing)
+            let hooks = "$dir/.devdeck/webhooks"
+            let app_dir = "$dir/app"
+            scope {
+                let server = fork { hook_server(port, hooks, true, stop, replays, inbox, ui) }
+                let sender = fork { replay_worker(hooks, ("127.0.0.1", app_port), replays, inbox, ui) }
+                let app = fork { hook_server(app_port, app_dir, false, stop, nothing, app_box, ui) }
+                let up = next_hook(inbox) is .Some(.Loaded(_)) && next_hook(inbox) is .Some(.Listening)
+                    && next_hook(app_box) is .Some(.Loaded(_)) && next_hook(app_box) is .Some(.Listening)
+                let ok = exchange(port, b"POST /pay HTTP/1.1\r\nHost: x\r\nX-Sig: s1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n\x00\xff\r\n0\r\n\r\n")
+                let arrived = next_hook(inbox)
+                let sending = next_hook(inbox)
+                let done = next_hook(inbox)
+                let at_app = next_hook(app_box)
+                let big = exchange(port, b"POST / HTTP/1.1\r\nContent-Length: 1048577\r\n\r\n")
+                let odd = exchange(port, b"what\r\n\r\n")
+                std.sync.Channel.close(stop)
+                std.sync.Channel.close(replays)
+                server.join_ok()
+                sender.join_ok()
+                app.join_ok()
+                assert up
+                assert ok.starts_with("HTTP/1.1 200 ") && big.starts_with("HTTP/1.1 413 ") && odd.starts_with("HTTP/1.1 400 ")
+                assert arrived is .Some(.Arrived { record: r, .. }) && r.body == [0u8, 255u8].to_vec()
+                assert sending is .Some(.Sent { how: .Sending, .. })
+                assert done is .Some(.Sent { how: .Done { status: 200, .. }, .. })
+                assert at_app is .Some(.Arrived { record: q, .. }) && q.body == [0u8, 255u8].to_vec()
+                    && std.text.from_utf8_lossy(q.raw_head).contains("X-Sig: s1\r\n")
+            }
+            let names = hook_ids(hooks)?
+            assert names.len() == 1
+            assert (std.sys.Fs.stat("$hooks/${names[0]}.http")?.mode & 0o777) == 0o600
+        }?
+    }
+}
+
+test "keeps only the newest records" {
+    provide { std.sys.Host } {
+        in_temp("keep") { dir =>
+            for i in 0u64..6 { save_hook("$dir/h", HookRecord { id: "10$i-0", raw_head: [], body: [] }, 4)? }
+            assert hook_ids("$dir/h")? == ["102-0", "103-0", "104-0", "105-0"].to_vec()
+            assert load_hook("$dir/h", "102-0") is .Some(_) && load_hook("$dir/h", "100-0") is .None
+        }?
+    }
+}
+
+test "a busy port and a stopped app are reported" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys } {
+        in_temp("busy") { dir =>
+            let wake = terminal.WakeChannel.open()
+            defer terminal.WakeChannel.close(move wake)
+            let ui = wake.waker()
+            let stop = std.sync.Channel.new<u8>(0)
+            defer std.sync.Channel.release(move stop)
+            let replays = std.sync.Channel.new<str>(0)
+            defer std.sync.Channel.release(move replays)
+            let inbox = std.sync.Channel.new<Msg>(0)
+            defer std.sync.Channel.release(move inbox)
+            let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move l)
+            let port = std.sys.Net.local_port(l)?
+            let gone = free_port()?
+            save_hook(dir, HookRecord { id: "5-0", raw_head: b"GET / HTTP/1.1\r\n\r\n".to_vec(), body: [] })?
+            scope {
+                let server = fork { hook_server(port, dir, false, stop, replays, inbox, ui) }
+                let loaded = next_hook(inbox)
+                let busy = next_hook(inbox)
+                let sender = fork { replay_worker(dir, ("127.0.0.1", gone), replays, inbox, ui) }
+                let _ = replays.send("5-0")
+                let sending = next_hook(inbox)
+                let failed = next_hook(inbox)
+                std.sync.Channel.close(stop)
+                std.sync.Channel.close(replays)
+                server.join_ok()
+                sender.join_ok()
+                assert loaded is .Some(.Loaded(items)) && items.len() == 1
+                assert busy is .Some(.Trouble(why)) && why.contains("使用中")
+                assert sending is .Some(_) && failed is .Some(.Sent { how: .Failed(_), .. })
+            }
+            assert load_hook(dir, "5-0") is .Some(_)
+        }?
+    }
+}
+
+test "webhook settings stay on this machine" {
+    let one = "[[process]]\nname = \"a\"\ncommand = \"b\"\n[webhook]\n"
+    let c = parse_config("${one}port = 4010\nforward = \"http://localhost:8080\"\nauto_forward = true\n", "/x")?
+    assert c.webhook is .Some(w) && w == HookSpec { port: 4010, forward: .Some(("localhost", 8080)), auto_forward: true }
+    for tail in ["", "port = 4010\nforward = \"http://example.com\"", "port = 4010\nforward = \"http://localhost:4010\"", "port = 4010\nauto_forward = true", "port = 4010\nforward = \"http://localhost:1/x\"", "port = 4010\nhost = \"0.0.0.0\""] {
+        let refused = try { let _ = parse_config("$one$tail\n", "/x")?; false } catch { ConfigError { .. } => true }
+        assert refused
+    }
+}

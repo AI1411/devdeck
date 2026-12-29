@@ -1,0 +1,201 @@
+/// Webhook のタブ。左に一覧、右に選んだ1件の内容を出す。
+namespace devdeck
+
+pub struct HooksView {
+    /// 0 なら使わない。
+    pub port: u16,
+    pub forward: str = "",
+    /// 古い順。画面には新しい順に出す。
+    pub items: Vec<HookItem> = [],
+    pub sel: str = "",
+    /// 一番新しいものを選び続けるか。
+    pub follow: bool = true,
+    pub record: Option<HookRecord> = .None,
+    /// `record` を読もうとした名前。読めなかったときに何度も読まないため。
+    priv loaded: str = "",
+    /// 伏せたヘッダーを見せるか。
+    pub reveal: bool = false,
+    /// 見ていない間に届いた件数。
+    pub fresh: u64 = 0,
+    pub listening: bool = false,
+    pub trouble: str = "",
+    pub at: Pos = Pos { top: 0, follow: false },
+    pub list_top: u64 = 0,
+    priv lines: Vec<str> = [],
+    /// `lines` を作ったときの横幅。0 なら作り直す。
+    priv lines_width: u64 = 0,
+}
+
+pub fn HooksView.new(spec: Option<HookSpec>) -> HooksView {
+    if spec is .Some(s) {
+        return HooksView { port: s.port, forward: if s.forward is .Some(f) { "http://${f.0}:${f.1}" } else { "" } }
+    }
+    HooksView { port: 0 }
+}
+
+pub fn HooksView.apply(mut h: HooksView, move msg: HookMsg, seen: bool) {
+    match move msg {
+        .Loaded(items) => {
+            h.items = items
+            if h.follow && h.items.len() > 0 { h.sel = h.items[h.items.len() - 1].id.clone() }
+        }
+        .Listening => { h.listening = true; h.trouble = "" }
+        .Trouble(why) => { h.trouble = why }
+        .Arrived { item, record } => {
+            if !seen { h.fresh += 1 }
+            if h.follow {
+                h.sel = item.id.clone()
+                h.show(move record)
+            }
+            h.items.push(item)
+            if h.items.len() > HOOK_KEEP { h.items = h.items[h.items.len() - HOOK_KEEP..h.items.len()].to_vec() }
+        }
+        .Sent { id, how } => {
+            for i in 0..h.items.len() { if h.items[i].id == id { h.items[i].sent = .Some(how.clone()) } }
+        }
+    }
+}
+
+/// 選んだ1件の内容を受け取る。
+pub fn HooksView.show(mut h: HooksView, move r: HookRecord) {
+    h.loaded = r.id.clone()
+    h.record = .Some(move r)
+    h.at = Pos { top: 0, follow: false }
+    h.lines_width = 0
+}
+
+/// 選んだ1件がまだ手元になければ読む。
+pub fn HooksView.load(mut h: HooksView, dir: str) needs { std.sys.Fs } {
+    if h.sel == h.loaded { return }
+    h.loaded = h.sel.clone()
+    h.record = .None
+    h.lines_width = 0
+    if load_hook(dir, h.sel) is .Some(r) { h.show(move r) }
+}
+
+/// 選んでいる位置。0 が一番新しい。
+priv fn HooksView.row_of(h: HooksView) -> u64 {
+    for i in 0..h.items.len() { if h.items[i].id == h.sel { return h.items.len() - 1 - i } }
+    h.items.len().saturating_sub(1)
+}
+
+pub fn HooksView.pick(mut h: HooksView, id: str) {
+    h.sel = id.clone()
+    h.follow = h.items.len() > 0 && h.items[h.items.len() - 1].id == id
+}
+
+pub fn HooksView.move_by(mut h: HooksView, down: bool) {
+    let n = h.items.len()
+    if n == 0 { return }
+    let k = h.row_of()
+    let to = if down { (k + 1) % n } else { (k + n - 1) % n }
+    h.pick(h.items[n - 1 - to].id)
+}
+
+pub fn HooksView.scroll(mut h: HooksView, delta: i64, rows: u64) { h.at = scroll_pos(h.at, delta, 0, h.lines.len(), rows) }
+
+pub fn HooksView.toggle_reveal(mut h: HooksView) { h.reveal = !h.reveal; h.lines_width = 0 }
+
+pub fn HooksView.badge(h: HooksView) -> str {
+    if !h.trouble.is_empty() { "✕" } else if h.fresh > 0 { "+${h.fresh}" } else { "" }
+}
+
+priv fn HooksView.build(mut h: HooksView, width: u64) {
+    if h.lines_width == width { return }
+    h.lines_width = width
+    let out: Vec<str> = []
+    if h.record is .Some(r) {
+        let head = parse_hook_head(r.raw_head) catch { BadRequest { .. } => HookHead { method: "", target: "", headers: [] } }
+        wrap_line("${head.method} ${clean_text(std.bytes.of_str(head.target))}", width, mut out)
+        for x in head.headers {
+            let value = if is_secret_header(x.name) && !h.reveal { "••••（v で表示）" } else { clean_text(x.value) }
+            wrap_line("${x.name}: $value", width, mut out)
+        }
+        out.push("")
+        if r.body.is_empty() { out.push("（本文なし）") }
+        for line in body_lines(r.body) { wrap_line(line, width, mut out) }
+    }
+    h.lines = out
+}
+
+pub fn bytes_text(n: u64) -> str {
+    if n < 1024 { return "${n}B" }
+    if n < 1024 * 1024 { return "${n / 1024}K" }
+    "${n / 1024 / 1024}M"
+}
+
+priv fn sent_text(s: HookSent) -> (str, bool) {
+    match s {
+        .Sending => ("送信中", true),
+        .Done { status, ms } => ("→$status ${millis_text(ms)}", status < 400),
+        .Failed(why) => ("→$why", false),
+    }
+}
+
+priv fn draw_hook_list(mut h: HooksView, mut v: tui.View<Msg>, width: u16, rows: u64) {
+    let th = v.theme()
+    let n = h.items.len()
+    let at = h.row_of()
+    let show = std.num.max<u64>(rows / 2, 1)
+    h.list_top = std.num.min<u64>(h.list_top, n.saturating_sub(show))
+    if at < h.list_top { h.list_top = at }
+    if at >= h.list_top + show { h.list_top = at - show + 1 }
+    v.col_keyed("hooks", width: .fixed(width), height: .Fill, clip: true) { v =>
+        for k in h.list_top..std.num.min<u64>(h.list_top + show, n) {
+            let it = h.items[n - 1 - k]
+            let on = it.id == h.sel
+            v.indexed(n - 1 - k) { v =>
+                v.col_keyed("hook", width: .Fill, height: .fixed(2), padding: .x(1), selected: on,
+                    background: if on { th.selected } else { ui.tokens.PackedColor.default() }) { v =>
+                    v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+                        v.text(it.method, height: .fixed(1), foreground: th.accent.foreground)
+                        v.text(it.target, width: .Fill, height: .fixed(1), foreground: th.text.foreground, bold: on)
+                    }
+                    v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+                        v.text("${it.at}  ${bytes_text(it.size)}", height: .fixed(1), foreground: th.quiet.foreground)
+                        if it.sent is .Some(s) {
+                            let (text, ok) = sent_text(s)
+                            v.text(text, width: .Fill, height: .fixed(1), foreground: if ok { th.ok.foreground } else { th.danger.foreground })
+                        }
+                    }
+                }
+                v.on_click(.PickHook(it.id.clone()))
+            }
+        }
+    }
+}
+
+pub fn HooksView.draw(mut h: HooksView, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    h.fresh = 0
+    let rows = v.height().to_u64().saturating_sub(3)
+    let cols = v.width().to_u64()
+    let width = std.num.clamp<u64>(cols * 40 / 100, 16, 56)
+    h.build(cols.saturating_sub(width + 3))
+    v.col(width: .Fill, height: .Fill) { v =>
+        v.row(width: .Fill, height: .fixed(1), gap: 2, padding: .x(1)) { v =>
+            if !h.trouble.is_empty() {
+                v.text(h.trouble, width: .Fill, height: .fixed(1), foreground: th.danger.foreground)
+            } else {
+                let to = if h.forward.is_empty() { "forward がないので再送はできません" } else { "再送先 ${h.forward}" }
+                v.text(if h.listening { "http://127.0.0.1:${h.port} で受信中  $to" } else { "準備中" }, width: .Fill, height: .fixed(1), foreground: th.quiet.foreground)
+            }
+            v.text("${h.items.len()}件", height: .fixed(1), foreground: th.text.foreground)
+        }
+        v.row(width: .Fill, height: .Fill) { v =>
+            draw_hook_list(mut h, mut v, width.to_u16(), rows)
+            v.divider(axis: .Vertical, foreground: th.border)
+            v.col_keyed("hook-body", width: .Fill, height: .Fill, clip: true, padding: .x(1)) { v =>
+                if h.items.is_empty() {
+                    v.text("まだ届いていません。どのパスとメソッドでも受け取ります。", wrap: true, foreground: th.quiet.foreground)
+                } else if h.record is .None {
+                    v.text("保存したファイルを読めません", foreground: th.danger.foreground)
+                }
+                let top = pos_top(h.at, 0, h.lines.len(), rows)
+                for k in top..std.num.min<u64>(top + rows, h.lines.len()) {
+                    v.text(if h.lines[k].is_empty() { " " } else { h.lines[k] }, width: .Fill, height: .fixed(1), foreground: th.text.foreground)
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,368 @@
+/// Webhook の受信、保存、再送を行うタスク。
+namespace devdeck
+
+/// 残す件数。
+pub const HOOK_KEEP: u64 = 500
+
+priv const REQUEST_TIMEOUT_NS: u64 = 10_000_000_000
+priv const REPLAY_TIMEOUT_NS: u64 = 30_000_000_000
+priv const DRAIN_NS: u64 = 5_000_000_000
+priv const STEP: std.time.Duration = std.time.Duration { ns: 5_000_000 }
+
+@derive(Eq, Show)
+pub struct HookSpec {
+    pub port: u16,
+    /// 送り先。この端末のアドレスだけ。
+    pub forward: Option<(str, u16)> = .None,
+    pub auto_forward: bool = false,
+}
+
+/// 一覧の1行。
+pub struct HookItem {
+    pub id: str,
+    /// 受け取った時刻。表示用。
+    pub at: str,
+    pub method: str,
+    pub target: str,
+    pub size: u64,
+    /// 最後に送り直した結果。
+    pub sent: Option<HookSent> = .None,
+}
+
+pub enum HookSent {
+    Sending,
+    Done { status: u64, ms: u64 },
+    Failed(str),
+}
+
+pub enum HookMsg {
+    Loaded(Vec<HookItem>),
+    Listening,
+    /// 受信できない理由。
+    Trouble(str),
+    Arrived { item: HookItem, record: HookRecord },
+    Sent { id: str, how: HookSent },
+}
+
+priv fn hook_item(r: HookRecord) -> Option<HookItem> needs { std.sys.Clock } {
+    let head = parse_hook_head(r.raw_head) catch { BadRequest { .. } => return .None }
+    // 名前の先頭は受け取った時刻（ナノ秒）。
+    let ns = std.num.parse_i64(r.id[0..r.id.find("-") ?? r.id.len()]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let t = std.time.Timestamp { ns }
+    let at = std.time.local(t) catch { std.sys.IoError { .. } => std.time.utc(t) }
+    .Some(HookItem {
+        id: r.id.clone(), at: std.time.format_civil(at, "%m-%d %H:%M:%S"),
+        method: head.method.clone(), target: clean_text(std.bytes.of_str(head.target)), size: r.body.len(),
+    })
+}
+
+/// 保存してある名前。古い順。
+priv fn hook_ids(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    if !std.sys.Fs.exists(dir)? { return out }
+    for e in std.sys.Fs.list(dir)? {
+        if e.name.ends_with(".http") && !e.name.starts_with(".") { out.push(e.name[0..e.name.len() - 5].clone()) }
+    }
+    out.sort()
+    out
+}
+
+/// 1件を読む。`id` は一覧にあったものだけを渡す。
+pub fn load_hook(dir: str, id: str) -> Option<HookRecord> needs { std.sys.Fs } {
+    try { HookRecord.decode(id, std.sys.Fs.read("$dir/$id.http")?) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// 1件をファイルに書き、`keep` 件を超えた分を古い順に消す。
+pub fn save_hook(dir: str, r: HookRecord, keep: u64 = HOOK_KEEP) needs { std.sys.Fs } fails { std.sys.IoError } {
+    private_dir(dir)?
+    // 書きかけのファイルが一覧に出ないよう、書き終えてから名前を付ける。
+    let part = "$dir/.${r.id}.part"
+    try {
+        write_part(part, r.encode())?
+        std.sys.Fs.rename(part, "$dir/${r.id}.http")?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let _ = remove_quiet(part)
+            fail std.sys.IoError { kind, path: dir.clone() }
+        }
+    }
+    let ids = hook_ids(dir)?
+    for i in 0..ids.len().saturating_sub(keep) { let _ = remove_quiet("$dir/${ids[i]}.http") }
+}
+
+priv fn write_part(path: str, data: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data.view_of())?
+}
+
+/// 消せたか。別の受信が先に消していることもある。
+priv fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// 届いた分を `buf` に足す。`Some(0)` は相手が閉じたか、読めない。
+priv fn read_ready(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> Option<u64> needs { std.sys.Net } {
+    try { .Some(std.sys.Net.recv_upto(fd, mut buf, 65536)?) } catch {
+        std.sys.IoError { kind, .. } => if kind is .WouldBlock { .None } else { .Some(0) },
+    }
+}
+
+/// すべて送る。`until` までに送れなければ false。
+priv fn send_until(fd: std.os.Fd, data: std.bytes.Bytes, until: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let at: u64 = 0
+    while at < data.len() {
+        let n: Option<u64> = try { .Some(std.sys.Net.send_from(fd, data, at)?) } catch {
+            std.sys.IoError { kind, .. } => if kind is .WouldBlock { .Some(0) } else { .None },
+        }
+        match n {
+            .None => return false,
+            .Some(0) => {
+                if std.sys.Clock.now() >= until { return false }
+                std.sys.Clock.sleep(STEP)
+            }
+            .Some(k) => { at += k }
+        }
+    }
+    true
+}
+
+/// 1つの要求を最後まで読む。
+priv fn read_request(fd: std.os.Fd, stop: std.sync.Channel<u8>, id: str) -> HookRecord needs { std.sys.Net, std.sys.Clock } fails { BadRequest } {
+    let until = std.sys.Clock.now() + REQUEST_TIMEOUT_NS
+    let buf = std.bytes.Bytes.new()
+    let scanned: u64 = 0
+    let head_len: u64 = 0
+    let want: u64 = 0
+    let chunked = false
+    let chunks = Chunks.new(0)
+    while true {
+        match read_ready(fd, mut buf) {
+            .None => {
+                if stop.is_closed() || std.sys.Clock.now() >= until { fail BadRequest { status: 408 } }
+                std.sys.Clock.sleep(STEP)
+                continue
+            }
+            .Some(0) => fail BadRequest { status: 400 },
+            .Some(_) => {}
+        }
+        if head_len == 0 {
+            head_len = head_end(buf.view_of(), scanned) ?? 0
+            if head_len == 0 {
+                if buf.len() > HOOK_HEAD_MAX { fail BadRequest { status: 431 } }
+                scanned = buf.len().saturating_sub(3)
+                continue
+            }
+            if head_len > HOOK_HEAD_MAX { fail BadRequest { status: 431 } }
+            let head = parse_hook_head(buf.view_of()[0..head_len])?
+            want = head.length ?? 0
+            if want > HOOK_BODY_MAX { fail BadRequest { status: 413 } }
+            chunked = head.chunked
+            chunks = Chunks.new(head_len)
+            if head.expects {
+                let go = std.bytes.Bytes.new()
+                go.push_bytes(b"HTTP/1.1 100 Continue\r\n\r\n")
+                if !send_until(fd, go, until) { fail BadRequest { status: 400 } }
+            }
+        }
+        let raw = buf.view_of()
+        let head = raw[0..head_len].to_vec()
+        if chunked {
+            chunks.feed(raw)?
+            if chunks.done { return HookRecord { id: id.clone(), raw_head: head, body: chunks.body.view_of().to_vec() } }
+        } else if buf.len() >= head_len + want {
+            return HookRecord { id: id.clone(), raw_head: head, body: raw[head_len..head_len + want].to_vec() }
+        }
+    }
+    fail BadRequest { status: 400 }
+}
+
+priv fn reason_of(status: u64) -> str {
+    match status {
+        200 => "OK",
+        408 => "Request Timeout",
+        413 => "Content Too Large",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        _ => "Bad Request",
+    }
+}
+
+priv fn answer(fd: std.os.Fd, status: u64) needs { std.sys.Net, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(std.bytes.of_str("HTTP/1.1 $status ${reason_of(status)}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+    let now = std.sys.Clock.now()
+    if !send_until(fd, out, now + 1_000_000_000) || status == 200 { return }
+    // 読み残しがあるまま閉じると、返事が相手に届く前に捨てられることがある。
+    let _ = try { std.sys.Net.shutdown_write(fd)?; true } catch { std.sys.IoError { .. } => false }
+    while std.sys.Clock.now() < now + 1_000_000_000 {
+        let junk = std.bytes.Bytes.new()
+        match read_ready(fd, mut junk) {
+            .Some(0) => return,
+            .Some(_) => {}
+            .None => std.sys.Clock.sleep(STEP),
+        }
+    }
+}
+
+/// 接続を1つずつ受け取り、保存して返事をする。`nth` は名前が重ならないようにするための番号。
+priv fn hook_worker(
+    nth: u64,
+    l: std.os.Fd,
+    dir: str,
+    auto_forward: bool,
+    stop: std.sync.Channel<u8>,
+    replays: std.sync.Channel<str>,
+    out: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, terminal.TermWakeSys } {
+    while !stop.is_closed() {
+        let fd = std.sys.Net.accept_nonblocking(l) catch {
+            // まだ来ていない。接続してすぐ切れたものなども、待って次を受け取ればよい。
+            std.sys.IoError { .. } => { let _ = stop.recv_timeout(30_000_000); continue }
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        let id = "${std.time.wall_ns()}-$nth"
+        let status: u64 = try {
+            let r = read_request(fd, stop, id)?
+            save_hook(dir, r)?
+            if hook_item(r) is .Some(item) { tell(out, waker, .Hook(.Arrived { item, record: r })) }
+            200
+        } catch {
+            BadRequest { status } => status,
+            std.sys.IoError { kind, .. } => {
+                tell(out, waker, .Hook(.Trouble("$dir に保存できません: ${io_text(kind)}")))
+                500
+            }
+        }
+        answer(fd, status)
+        if status == 200 && auto_forward { let _ = replays.send(id) }
+    }
+}
+
+/// 保存してあるものを読み、127.0.0.1 で接続を待つ。`stop` が閉じられたら終わる。
+pub fn hook_server(
+    port: u16,
+    dir: str,
+    auto_forward: bool,
+    stop: std.sync.Channel<u8>,
+    replays: std.sync.Channel<str>,
+    out: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+) needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs, terminal.TermWakeSys } {
+    let items: Vec<HookItem> = []
+    try {
+        let ids = hook_ids(dir)?
+        for i in ids.len().saturating_sub(HOOK_KEEP)..ids.len() {
+            if load_hook(dir, ids[i]) is .Some(r) && hook_item(r) is .Some(item) { items.push(item) }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => tell(out, waker, .Hook(.Trouble("$dir を読めません: ${io_text(kind)}"))),
+    }
+    tell(out, waker, .Hook(.Loaded(move items)))
+    let told = false
+    while !stop.is_closed() {
+        try {
+            let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move l)
+            std.sys.Net.set_nonblocking(l, true)?
+            tell(out, waker, .Hook(.Listening))
+            told = false
+            // 1つの接続が遅くても、ほかの受信が進むようにする。
+            scope {
+                let jobs: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+                for n in 0u64..4 { jobs.push(fork { hook_worker(n, l, dir, auto_forward, stop, replays, out, waker) }) }
+                for j in move jobs { j.join_ok() }
+            }
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if !told {
+                    let why = if io_text(kind) == io_text(.Other { code: std.os.EADDRINUSE }) { "ポート $port は使用中です" } else { "ポート $port で受信できません: ${io_text(kind)}" }
+                    tell(out, waker, .Hook(.Trouble("$why。空くまで待っています")))
+                    told = true
+                }
+            }
+        }
+        // 空くのを待って、もう一度試す。
+        let _ = stop.recv_timeout(2_000_000_000)
+    }
+}
+
+/// 応答のコードと、それが届くまでの時間。
+priv fn send_record(r: HookRecord, to: (str, u16), replays: std.sync.Channel<str>, on_status: (HookSent) -> ()) needs { std.sys.Net, std.sys.Clock } {
+    let head = parse_hook_head(r.raw_head) catch { BadRequest { .. } => { on_status(.Failed("保存した内容を読めません")); return } }
+    let data = replay_request(head, r.body, to.0, to.1)
+    let began = std.sys.Clock.now()
+    let until = began + REPLAY_TIMEOUT_NS
+    for addr in loopback_addrs(to.0, to.1) {
+        let reached = try {
+            let fd = std.sys.Net.connect(addr, .Some(timespec(1_000_000_000)))?
+            defer std.sys.Net.close_quiet(move fd)
+            std.sys.Net.set_nonblocking(fd, true)?
+            // 本文を読まずに返事をする相手もいるので、送れなくても返事は読む。
+            let sent_all = send_until(fd, data, until)
+            let got = std.bytes.Bytes.new()
+            let status: u64 = 0
+            let quit = until
+            while std.sys.Clock.now() < quit && !replays.is_closed() {
+                match read_ready(fd, mut got) {
+                    .Some(0) => break,
+                    .Some(_) => {
+                        if status == 0 {
+                            status = final_status(got.view_of()) ?? 0
+                            if status != 0 {
+                                on_status(.Done { status, ms: (std.sys.Clock.now() - began) / 1_000_000 })
+                                // すぐ閉じると、まだ動いている処理が打ち切られることがある。
+                                quit = std.num.min<u64>(until, std.sys.Clock.now() + DRAIN_NS)
+                            }
+                        } else {
+                            got = std.bytes.Bytes.new()
+                        }
+                    }
+                    .None => std.sys.Clock.sleep(STEP),
+                }
+            }
+            if status == 0 {
+                on_status(.Failed(if !sent_all { "送信の途中で切れました" } else if std.sys.Clock.now() >= until { "30秒待っても返事がありません" } else { "返事がないまま切れました" }))
+            }
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if reached { return }
+    }
+    on_status(.Failed("接続できません"))
+}
+
+/// 途中経過（1xx）を飛ばした応答のコード。まだなら `.None`。
+pub fn final_status(raw: [u8]) -> Option<u64> {
+    let at: u64 = 0
+    while at < raw.len() {
+        let rest = raw[at..raw.len()]
+        let n = http_status(std.text.from_utf8_lossy(rest[0..std.num.min<u64>(rest.len(), 16)])) ?? 0
+        if n == 0 || n >= 200 { return if n == 0 { .None } else { .Some(n) } }
+        let end = head_end(rest, 0) ?? 0
+        if end == 0 { return .None }
+        at += end
+    }
+    .None
+}
+
+/// 頼まれた順に、`to` へ送り直す。`replays` が閉じられたら終わる。
+pub fn replay_worker(
+    dir: str,
+    to: (str, u16),
+    replays: std.sync.Channel<str>,
+    out: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, terminal.TermWakeSys } {
+    while true {
+        let id = replays.recv() catch { std.sync.ChannelClosed { .. } => return }
+        if replays.is_closed() { return }
+        tell(out, waker, .Hook(.Sent { id: id.clone(), how: .Sending }))
+        if load_hook(dir, id) is .Some(r) {
+            send_record(r, to, replays) { how => tell(out, waker, .Hook(.Sent { id: id.clone(), how: how.clone() })) }
+        } else {
+            tell(out, waker, .Hook(.Sent { id: id.clone(), how: .Failed("保存したファイルがありません") }))
+        }
+    }
+}

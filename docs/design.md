@@ -2,7 +2,7 @@
 
 [要件定義](requirements.md) · [タスク一覧](../README.md#tasks)
 
-[Blood](https://github.com/anomalyco/blood) 0.0.26 で実装する。P2 まで実装済みで、macOS と Ubuntu の自動テストを通している。P3 以降はパッケージの文書を読んで決めた設計で、試作はしていない。
+[Blood](https://github.com/anomalyco/blood) 0.0.26 で実装する。P3 まで実装済みで、macOS と Ubuntu の自動テストを通している。P4 はパッケージの文書を読んで決めた設計で、試作はしていない。
 
 ## 全体の構成
 
@@ -32,6 +32,9 @@
 | `gotest.blood` | `go test -json` の読み取りと結果の木 |
 | `testrun.blood` | `go test` の実行と打ち切り、変更されたパッケージの判定 |
 | `testview.blood` | テストのタブの描画と操作 |
+| `hookhttp.blood` | Webhook の要求の読み取り、保存の形、再送する要求の組み立て |
+| `hooks.blood` | Webhook の受信、保存、再送 |
+| `hookview.blood` | Webhook のタブの描画と操作 |
 | `app.blood` | 画面の状態、タブ、描画、キー操作 |
 | `main.blood` | 引数の解釈と全体の組み立て |
 
@@ -267,7 +270,7 @@ q は停止の指示を出し、全プロセスの終了を確認してから画
 
 **Webhookを受信して保存する**　先行要件　R15
 
-`pkg/http` のサーバーを 127.0.0.1 で開く。`.devdeck/webhooks/` に1件1ファイル（0600）で保存し、500件を超えたら古い順に消す。インターネットへの公開は対象外とし、必要なら cloudflared などのトンネルを devdeck のプロセスとして登録する。mockly は決めた応答を返すモックサーバーで、受信内容の保存と再送を行うこの機能とは役割が違う。
+127.0.0.1 で接続を待ち、4つのタスクで並行に受け取る。`pkg/http` のサーバーは知らないメソッドを501で断り、ヘッダーの数と大きさにも小さい上限があるため、要求の読み取りは自前で行う。長さの指定があいまいな要求は400で断る。`.devdeck/webhooks/` に1件1ファイル（0600）で保存し、500件を超えたら古い順に消す。インターネットへの公開は対象外とし、必要なら cloudflared などのトンネルを devdeck のプロセスとして登録する。mockly は決めた応答を返すモックサーバーで、受信内容の保存と再送を行うこの機能とは役割が違う。
 
 [受け入れテストの条件](requirements.md#r19)
 
@@ -275,7 +278,7 @@ q は停止の指示を出し、全プロセスの終了を確認してから画
 
 **受信した内容を確かめる**　先行要件　R19
 
-整形は `std.json.format_pretty` を使い、失敗したら元の文字列を出す。制御文字は端末に渡す前に取り除く。Authorization、Cookie と、名前に signature、token、secret を含むヘッダーは伏せ、v で表示を切り替える。伏せるのは表示だけで、保存と再送には元の値を使う。
+整形は `std.json.format_pretty` を使い、失敗したら元の文字列を出す。制御文字は端末に渡す前に取り除く。Authorization、Cookie と、名前に signature、token、secret、api-key を含むヘッダーは伏せ、v で表示を切り替える。伏せるのは表示だけで、保存と再送には元の値を使う。
 
 [受け入れテストの条件](requirements.md#r20)
 

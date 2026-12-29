@@ -59,6 +59,7 @@ pub struct Config {
     pub log_dir: Option<str> = .None,
     /// Go のテストを動かすフォルダ。
     pub test_dir: Option<str> = .None,
+    pub webhook: Option<HookSpec> = .None,
 }
 
 @derive(Show)
@@ -310,6 +311,33 @@ priv fn parse_test(v: toml.Value, base_dir: str) -> str fails { ConfigError } {
     if dir.is_empty() || dir == "." { base_dir.clone() } else { std.path.join(base_dir, dir) }
 }
 
+priv fn parse_webhook(v: toml.Value) -> HookSpec fails { ConfigError } {
+    let out = HookSpec { port: 0 }
+    match v {
+        .Table(entries) => {
+            for e in entries {
+                match e.key {
+                    "port" => { out.port = want_port(e.value, "webhook.port")? }
+                    "forward" => {
+                        let (host, port, path) = split_http_url(want_str(e.value, "webhook.forward")?, "webhook.forward")?
+                        // 届いた内容を、誤って本番へ送らないため。
+                        if !is_loopback(host) { fail bad("webhook.forward はこの端末のアドレス（localhost, 127.0.0.1, [::1]）で書いてください") }
+                        if path != "/" { fail bad("webhook.forward にパスは書けません。届いたときのパスへ送ります") }
+                        out.forward = .Some((host, port))
+                    }
+                    "auto_forward" => { out.auto_forward = want_bool(e.value, "webhook.auto_forward")? }
+                    _ => fail bad("webhook.${e.key} は知らない項目です（使えるのは port, forward, auto_forward）"),
+                }
+            }
+        }
+        _ => fail bad("webhook は [webhook] の形で書いてください"),
+    }
+    if out.port == 0 { fail bad("webhook に port がありません") }
+    if out.forward is .Some(f) { if f.1 == out.port { fail bad("webhook.forward が webhook.port と同じポートです") } }
+    if out.auto_forward && out.forward is .None { fail bad("webhook.auto_forward には forward が必要です") }
+    out
+}
+
 priv fn parse_log(v: toml.Value, base_dir: str) -> str fails { ConfigError } {
     let dir = ""
     match v {
@@ -351,8 +379,9 @@ pub fn parse_config(text: str, base_dir: str) -> Config fails { ConfigError } {
                         }
                     }
                     "log" => { cfg.log_dir = .Some(parse_log(e.value, base_dir)?) }
+                    "webhook" => { cfg.webhook = .Some(parse_webhook(e.value)?) }
                     "test" => { cfg.test_dir = .Some(parse_test(e.value, base_dir)?) }
-                    _ => fail bad("${e.key} は知らない項目です（使えるのは [[process]], [log], [test]）"),
+                    _ => fail bad("${e.key} は知らない項目です（使えるのは [[process]], [log], [test], [webhook]）"),
                 }
             }
         }

@@ -1,0 +1,298 @@
+/// Webhook の受信に使う HTTP/1.1 の読み取り。
+///
+/// 届いたヘッダーをそのまま残し、知らないメソッドも受け取るため、`pkg/http` は使わない。
+namespace devdeck
+
+pub const HOOK_BODY_MAX: u64 = 1024 * 1024
+pub const HOOK_HEAD_MAX: u64 = 64 * 1024
+
+/// 受け取れない要求。`status` を返して閉じる。
+@derive(Copy)
+pub struct BadRequest { pub status: u64 }
+
+@derive(Eq, Show)
+pub struct HookHeader { pub name: str, pub value: Vec<u8> }
+
+@derive(Eq, Show)
+pub struct HookHead {
+    pub method: str,
+    pub target: str,
+    pub headers: Vec<HookHeader>,
+    /// `Content-Length` の値。
+    pub length: Option<u64> = .None,
+    pub chunked: bool = false,
+    pub expects: bool = false,
+}
+
+/// 保存した1件。
+@derive(Eq, Show)
+pub struct HookRecord {
+    pub id: str,
+    /// 届いたままの要求行とヘッダー。最後の空行を含む。
+    pub raw_head: Vec<u8>,
+    pub body: Vec<u8>,
+}
+
+/// `raw` の中で最初の空行の直後の位置。
+pub fn head_end(raw: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i + 4 <= raw.len() {
+        if raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n' { return .Some(i + 4) }
+        i += 1
+    }
+    .None
+}
+
+priv fn is_token(s: str) -> bool {
+    if s.is_empty() { return false }
+    for c in std.bytes.of_str(s) {
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || "!#$%&'*+-.^_`|~".contains(std.text.from_scalar(c.to_u32()))
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn trim_bytes(raw: [u8]) -> Vec<u8> {
+    let a: u64 = 0
+    let b = raw.len()
+    while a < b && (raw[a] == ' ' || raw[a] == '\t') { a += 1 }
+    while b > a && (raw[b - 1] == ' ' || raw[b - 1] == '\t') { b -= 1 }
+    raw[a..b].to_vec()
+}
+
+/// 要求行とヘッダーを読む。`raw` は最後の空行まで。
+///
+/// 長さの指定があいまいなものは断る。送り直したときに、相手が別の区切りで読むのを防ぐため。
+pub fn parse_hook_head(raw: [u8]) -> HookHead fails { BadRequest } {
+    let lines: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    for i in 0..raw.len() {
+        let c = raw[i]
+        if c == '\n' {
+            if i == 0 || raw[i - 1] != '\r' { fail BadRequest { status: 400 } }
+            lines.push((from, i - 1))
+            from = i + 1
+        } else if c == 0u8 || (c == '\r' && (i + 1 >= raw.len() || raw[i + 1] != '\n')) {
+            fail BadRequest { status: 400 }
+        }
+    }
+    if lines.is_empty() { fail BadRequest { status: 400 } }
+    let first = std.text.from_utf8(raw[lines[0].0..lines[0].1].to_vec()) catch { std.Malformed { .. } => fail BadRequest { status: 400 } }
+    let a = first.find(" ") ?? 0
+    let b = first.rfind(" ") ?? 0
+    if a == 0 || b <= a + 1 { fail BadRequest { status: 400 } }
+    let method = first[0..a]
+    let target = first[a + 1..b]
+    if !is_token(method) || (first[b + 1..first.len()] != "HTTP/1.1" && first[b + 1..first.len()] != "HTTP/1.0") { fail BadRequest { status: 400 } }
+    for c in std.bytes.of_str(target) { if c <= ' ' || c == 0x7Fu8 { fail BadRequest { status: 400 } } }
+    let head = HookHead { method: method.clone(), target: target.clone(), headers: [] }
+    for k in 1..lines.len() {
+        let line = raw[lines[k].0..lines[k].1]
+        if line.is_empty() { continue }
+        let colon: u64 = 0
+        while colon < line.len() && line[colon] != ':' { colon += 1 }
+        let name = std.text.from_utf8_lossy(line[0..colon])
+        if colon >= line.len() || !is_token(name) { fail BadRequest { status: 400 } }
+        let value = trim_bytes(line[colon + 1..line.len()])
+        let text = std.text.from_utf8_lossy(value)
+        match std.text.ascii_lower_str(name) {
+            "content-length" => {
+                for c in value { if c < '0' || c > '9' { fail BadRequest { status: 400 } } }
+                // 桁あふれは、大きすぎる本文として扱う。
+                let n = std.num.parse_u64(text) catch {
+                    std.Malformed { .. } => fail BadRequest { status: 400 },
+                    std.Overflow { .. } => fail BadRequest { status: 413 },
+                }
+                if head.length is .Some(m) && m != n { fail BadRequest { status: 400 } }
+                head.length = .Some(n)
+            }
+            "transfer-encoding" => {
+                if head.chunked || std.text.ascii_lower_str(text) != "chunked" { fail BadRequest { status: 501 } }
+                head.chunked = true
+            }
+            "expect" => { if std.text.ascii_lower_str(text) == "100-continue" { head.expects = true } }
+            _ => {}
+        }
+        head.headers.push(HookHeader { name, value })
+    }
+    if head.chunked && head.length is .Some(_) { fail BadRequest { status: 400 } }
+    head
+}
+
+@derive(Copy)
+priv enum ChunkStep { Size, Data(u64), DataEnd, Trailer }
+
+/// `Transfer-Encoding: chunked` の本文を、届いた分ずつ読む。
+pub struct Chunks {
+    at: u64,
+    step: ChunkStep = .Size,
+    pub body: std.bytes.Bytes,
+    pub done: bool = false,
+}
+
+pub fn Chunks.new(at: u64) -> Chunks { Chunks { at, body: std.bytes.Bytes.new() } }
+
+/// `from` から始まる行の終わり。
+priv fn crlf_at(raw: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i + 1 < raw.len() {
+        if raw[i] == '\r' && raw[i + 1] == '\n' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn chunk_size(line: [u8]) -> u64 fails { BadRequest } {
+    let n: u64 = 0
+    let digits: u64 = 0
+    for c in line {
+        let d = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10u8 } else if c >= 'A' && c <= 'F' { c - 'A' + 10u8 } else { 16u8 }
+        if d == 16u8 {
+            if c == ';' || c == ' ' || c == '\t' { break }
+            fail BadRequest { status: 400 }
+        }
+        digits += 1
+        if digits > 15 { fail BadRequest { status: 413 } }
+        n = n * 16 + d.to_u64()
+    }
+    if digits == 0 { fail BadRequest { status: 400 } }
+    n
+}
+
+/// `raw` に足された分を読む。
+pub fn Chunks.feed(mut c: Chunks, raw: [u8]) fails { BadRequest } {
+    while !c.done && c.at <= raw.len() {
+        match c.step {
+            .Size => {
+                let end = crlf_at(raw, c.at) ?? std.u64.MAX
+                if end == std.u64.MAX {
+                    if raw.len() - c.at > 4096 { fail BadRequest { status: 400 } }
+                    return
+                }
+                let n = chunk_size(raw[c.at..end])?
+                if n > HOOK_BODY_MAX || c.body.len() + n > HOOK_BODY_MAX { fail BadRequest { status: 413 } }
+                c.at = end + 2
+                c.step = if n == 0 { .Trailer } else { .Data(n) }
+            }
+            .Data(left) => {
+                let n = std.num.min<u64>(left, raw.len() - c.at)
+                if n == 0 { return }
+                c.body.push_bytes(raw[c.at..c.at + n])
+                c.at += n
+                c.step = if n == left { .DataEnd } else { .Data(left - n) }
+            }
+            .DataEnd => {
+                if raw.len() - c.at < 2 { return }
+                if raw[c.at] != '\r' || raw[c.at + 1] != '\n' { fail BadRequest { status: 400 } }
+                c.at += 2
+                c.step = .Size
+            }
+            .Trailer => {
+                let end = crlf_at(raw, c.at) ?? std.u64.MAX
+                if end == std.u64.MAX {
+                    if raw.len() - c.at > HOOK_HEAD_MAX { fail BadRequest { status: 431 } }
+                    return
+                }
+                if end == c.at { c.done = true }
+                c.at = end + 2
+            }
+        }
+    }
+}
+
+/// ファイルに書く形。
+pub fn HookRecord.encode(r: HookRecord) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(std.bytes.of_str("devdeck-webhook 1 ${r.raw_head.len()} ${r.body.len()}\n"))
+    out.push_bytes(r.raw_head)
+    out.push_bytes(r.body)
+    out
+}
+
+/// ファイルから読む。壊れていれば `.None`。
+pub fn HookRecord.decode(id: str, raw: [u8]) -> Option<HookRecord> {
+    let nl: u64 = 0
+    while nl < raw.len() && nl < 80 && raw[nl] != '\n' { nl += 1 }
+    if nl >= raw.len() || raw[nl] != '\n' { return .None }
+    let first = std.text.from_utf8_lossy(raw[0..nl])
+    let words: Vec<str> = []
+    for w in first.split(" ") { words.push(w.clone()) }
+    if words.len() != 4 || words[0] != "devdeck-webhook" || words[1] != "1" { return .None }
+    let sizes: Option<(u64, u64)> = try { .Some((std.num.parse_u64(words[2])?, std.num.parse_u64(words[3])?)) } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+    if sizes is .Some(s) {
+        let rest = raw.len() - nl - 1
+        if s.0 > rest || s.1 != rest - s.0 { return .None }
+        let at = nl + 1
+        return .Some(HookRecord { id: id.clone(), raw_head: raw[at..at + s.0].to_vec(), body: raw[at + s.0..raw.len()].to_vec() })
+    }
+    .None
+}
+
+/// 送り直すときに作り直すヘッダー。接続1本ごとの決まりで、内容ではない。
+priv fn is_hop_header(name: str) -> bool {
+    match std.text.ascii_lower_str(name) {
+        "host" | "content-length" | "connection" | "transfer-encoding" | "keep-alive" | "proxy-connection" | "upgrade" | "expect" | "te" | "trailer" => true,
+        _ => false,
+    }
+}
+
+/// `host:port` へ送り直す要求を作る。
+pub fn replay_request(head: HookHead, body: [u8], host: str, port: u16) -> std.bytes.Bytes {
+    let target = head.target.clone()
+    if head.target.starts_with("http://") || head.target.starts_with("https://") {
+        let rest = head.target[(head.target.find("://") ?? 0) + 3..head.target.len()]
+        let slash = rest.find("/") ?? rest.len()
+        target = if slash < rest.len() { rest[slash..rest.len()].clone() } else { "/" }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(std.bytes.of_str("${head.method} $target HTTP/1.1\r\nHost: $host:$port\r\n"))
+    for h in head.headers {
+        if is_hop_header(h.name) { continue }
+        out.push_bytes(std.bytes.of_str("${h.name}: "))
+        out.push_bytes(h.value)
+        out.push_bytes(b"\r\n")
+    }
+    if head.chunked || head.length is .Some(_) { out.push_bytes(std.bytes.of_str("Content-Length: ${body.len()}\r\n")) }
+    out.push_bytes(b"Connection: close\r\n\r\n")
+    out.push_bytes(body)
+    out
+}
+
+/// 画面では伏せるヘッダーか。
+pub fn is_secret_header(name: str) -> bool {
+    let n = std.text.ascii_lower_str(name)
+    if n == "authorization" || n == "proxy-authorization" || n == "cookie" { return true }
+    for w in ["signature", "token", "secret", "api-key", "apikey"] { if n.contains(w) { return true } }
+    false
+}
+
+/// 本文を表示用の行にする。JSON は整形し、それ以外は制御文字を除いてそのまま出す。
+pub fn body_lines(body: [u8]) -> Vec<str> {
+    let text = std.text.from_utf8_lossy(body)
+    let t = text.trim()
+    if t.starts_with("{") || t.starts_with("[") {
+        text = std.json.format_pretty(t) catch { std.json.Bad { .. } => text.clone() }
+    }
+    let out: Vec<str> = []
+    for line in std.text.lines(text) { out.push(clean_text(std.bytes.of_str(line))) }
+    out
+}
+
+/// 横幅で折り返して `out` に足す。
+pub fn wrap_line(line: str, width: u64, mut out: Vec<str>) {
+    if line.len() <= width || width < 4 { out.push(line.clone()); return }
+    let from: u64 = 0
+    let used: u64 = 0
+    let at: u64 = 0
+    while at < line.len() {
+        let next = at + 1
+        while next < line.len() && !line.is_char_boundary(next) { next += 1 }
+        let w = if next - at == 1 { 1 } else { ui.tokens.str_width_with(line[at..next], .Unicode) }
+        if used + w > width { out.push(line[from..at].clone()); from = at; used = 0 }
+        used += w
+        at = next
+    }
+    out.push(line[from..line.len()].clone())
+}

@@ -2,12 +2,12 @@
 namespace devdeck
 
 @derive(Copy, Eq, Show)
-pub enum Tab { Procs, Tests }
+pub enum Tab { Procs, Tests, Hooks }
 
-pub const TABS: [Tab; 2] = [Tab.Procs, Tab.Tests]
+pub const TABS: [Tab; 3] = [Tab.Procs, Tab.Tests, Tab.Hooks]
 
 pub fn Tab.title(t: Tab) -> str {
-    match t { .Procs => "プロセス", .Tests => "テスト" }
+    match t { .Procs => "プロセス", .Tests => "テスト", .Hooks => "Webhook" }
 }
 
 @derive(Copy, Eq, Show)
@@ -15,6 +15,8 @@ pub enum Act {
     Go(Tab),
     TestAll,
     TestFailed,
+    Replay,
+    Reveal,
     Open,
     Close,
     OpenClose,
@@ -97,8 +99,11 @@ pub fn act_defs() -> Vec<ActDef> {
         def_in(.Tests, .Open, "l →", "開く", [k('l'), k(terminal.KEY_RIGHT)]),
         def_in(.Tests, .Close, "h ←", "閉じる / 親へ", [k('h'), k(terminal.KEY_LEFT)]),
         def_in(.Tests, .OpenClose, "Enter", "開閉", [k(terminal.KEY_ENTER), k(' ')]),
+        def_in(.Hooks, .Replay, "r", "選んだ Webhook を再送", [k('r')]),
+        def_in(.Hooks, .Reveal, "v", "伏せたヘッダーを表示 / 伏せる", [k('v')]),
         def(.Go(.Procs), "1", "プロセスのタブ", [k('1')]),
         def(.Go(.Tests), "2", "テストのタブ", [k('2')]),
+        def(.Go(.Hooks), "3", "Webhook のタブ", [k('3')]),
         def(.Palette, "^p", "コマンドパレット", [ctrl('p')]),
         def(.Help, "?", "キー操作の一覧", [k('?')]),
         def(.Quit, "q ^c", "すべて止めて終了（2回で強制）", [k('q'), ctrl('c')]),

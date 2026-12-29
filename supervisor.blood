@@ -84,6 +84,7 @@ pub enum Msg {
     /// `lsof` の結果。取れなければ `.None`。
     Ports(Option<Vec<PortRow>>),
     Test(TestMsg),
+    Hook(HookMsg),
     /// すべてのプロセスが終わり、このタスクも終わる。
     AllStopped,
     /// 一覧の行がクリックされた。
@@ -92,6 +93,8 @@ pub enum Msg {
     Go(Tab),
     /// テストの行がクリックされた。
     PickTest(u64),
+    /// Webhook の行がクリックされた。
+    PickHook(str),
 }
 
 priv struct Slot {
