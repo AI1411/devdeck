@@ -165,6 +165,41 @@ url_env = "DATABASE_URL"                # PostgreSQL のURLを入れた環境変
 
 一覧の2行目に、子プロセスまで合計した値が出ます。取得できない値は `-` です。CPU は `ps` の値で、今この瞬間の値ではありません（Linux では起動してからの平均、macOS では直近の平均）。ポートの表示には `lsof` が必要です。
 
+### プラグイン（Lua）
+
+```toml
+[[plugin]]
+file = "devdeck/errors.lua"             # 設定ファイルのフォルダから見た場所。書いた順に通す
+```
+
+プロセスのログを書き換え、「集計」のタブ（`5`）に好きな行を出せます。
+
+```lua
+local errors = {}
+
+-- 1行ごとに呼ばれる。文字列を返すと書き換え、false を返すと隠し、何も返さなければそのまま出す。
+function on_line(process, line)
+  if line:find("GET /healthz", 1, true) then return false end
+  if line:find("ERROR", 1, true) then errors[process] = (errors[process] or 0) + 1 end
+  return (line:gsub("token=%w+", "token=***"))
+end
+
+-- 「集計」のタブに出す行を返す。
+function view()
+  local out = {}
+  for process, n in pairs(errors) do out[#out + 1] = process .. " のエラー " .. n end
+  table.sort(out)
+  return out
+end
+```
+
+- 書き換えた結果は、巻き戻し、障害レポート、MCP にも使われます。`log_dir` のファイルには元のログを書きます。準備完了の `log` も元のログで判定します。
+- `on_line` に渡す `line` からは色の指定を除きます。書き換えなかった行の色は残ります。
+- Lua からファイル、通信、プロセス、環境変数は使えません。`io` や `os` もありません。
+- 1回に使える処理の量とメモリには上限があります。超えるかエラーになると、そのプラグインだけを止め、理由を「集計」のタブに出します。ログはそのまま流れます。
+- `on_line` があると、行は改行が届いてから表示されます。改行のない入力待ちの表示などは、プロセスが終わるまで出ません。
+- 直したファイルは、devdeck を起動し直すと読み込まれます。
+
 ### AI から読む（MCP）
 
 ```toml
