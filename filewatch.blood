@@ -47,14 +47,17 @@ pub fn is_excluded(root: str, path: str, extra: Vec<str>) -> bool needs { std.sy
 
 priv fn absolute(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.resolve(path)? }
 
+/// 監視を始めた直後の時間。この間に届いた「消えた」は、始める前のものとみなす。
+priv const WARMUP_NS: u64 = 500_000_000
+
 /// 監視を始める前の変更か。macOS は、直前に起きた変更も届けてくる。
-priv fn happened_before(path: str, started: std.time.Timestamp) -> bool needs { std.sys.Fs } {
+priv fn happened_before(path: str, started: std.time.Timestamp, warming: bool) -> bool needs { std.sys.Fs } {
     try {
         let s = std.sys.Fs.stat(path)?
         s.modified.ns < started.ns && s.changed.ns < started.ns
     } catch {
-        // 消えたファイルは、監視を始めた後に消えたものとして扱う。
-        std.sys.IoError { .. } => false,
+        // 消えたファイルの時刻はわからない。
+        std.sys.IoError { .. } => warming,
     }
 }
 
@@ -73,6 +76,7 @@ pub fn watch_paths(
     let w = watch.Watch.open(watch.Config { ignore: rules, coalesce_ms: 50, gitignore: true })?
     defer watch.Watch.close(move w)
     let started = std.time.Timestamp { ns: std.time.wall_ns() }
+    let warm_until = std.sys.Clock.now() + WARMUP_NS
     let root = ""
     let tops: Vec<str> = []
     for p in paths {
@@ -90,7 +94,7 @@ pub fn watch_paths(
         let now = std.sys.Clock.now()
         for e in batch {
             if hits.len() >= 1000 || hits.contains(e.path) || tops.contains(e.path) { continue }
-            if !is_excluded(root, e.path, ignore) && !happened_before(e.path, started) {
+            if !is_excluded(root, e.path, ignore) && !happened_before(e.path, started, now < warm_until) {
                 hits.push(e.path.clone())
                 due = now + SETTLE_NS
             }
