@@ -191,6 +191,7 @@ priv fn run_deck(file: str, cfg: Config) -> u8 needs {
             app.db.label = try { db_label(db_config(db_url)?) } catch { ConfigError { .. } => name.clone() }
         }
     }
+    let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
     let start = std.time.Timestamp { ns: std.time.wall_ns() }
     let zone_ns = zone_offset_ns(start)
     let deck = Deck.new(move app, start.ns - std.sys.Clock.now().to_i64() + zone_ns)
@@ -231,7 +232,7 @@ priv fn run_deck(file: str, cfg: Config) -> u8 needs {
         let meter = fork { watch_stats(stop, inbox, ui_waker) }
         let extra: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
         if !go_dir.is_empty() {
-            extra.push(fork { test_worker(go_dir, tests, inbox, ui_waker) })
+            extra.push(fork { test_worker(go_dir, tmp, tests, inbox, ui_waker) })
             extra.push(fork { watch_go(go_dir, stop, tests, inbox, ui_waker) })
         }
         if cfg.webhook is .Some(w) {

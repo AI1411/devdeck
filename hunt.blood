@@ -1,0 +1,204 @@
+/// ときどき失敗するテストを探す。1回だけビルドし、できたものを何度も動かす。
+namespace devdeck
+
+pub const HUNT_RUNS: u64 = 200
+pub const HUNT_NS: u64 = 180_000_000_000
+/// 同時に動かす数。
+pub const HUNT_WIDTH: u64 = 4
+priv const HUNT_OUTPUT: u64 = 256 * 1024
+
+@derive(std.Json)
+pub enum HuntEnd {
+    /// `round` 回目に失敗した。
+    Failed { round: u64, command: str, output: str },
+    /// 一度も失敗しなかった。
+    Clean,
+    Stopped(str),
+}
+
+@derive(std.Json)
+pub enum HuntMsg {
+    Begin { pkg: str, name: str, total: u64 },
+    /// 動かし終わった回数。
+    Done(u64),
+    End { done: u64, end: HuntEnd },
+}
+
+/// 画面に出す状態。
+pub struct Hunt {
+    pub pkg: str,
+    pub name: str,
+    pub total: u64,
+    pub done: u64 = 0,
+    pub end: Option<HuntEnd> = .None,
+}
+
+pub fn hunt_label(pkg: str, name: str) -> str { if name.is_empty() { pkg.clone() } else { name.clone() } }
+
+/// `Test/sub` は、段ごとに分けた正規表現にする。
+priv fn hunt_pattern(name: str) -> str {
+    let out = ""
+    for part in name.split("/") {
+        if !out.is_empty() { out.push("/") }
+        out.push("^${quote_regex(part)}$")
+    }
+    out
+}
+
+/// `tests` が空ならパッケージ全体。
+priv fn round_args(tests: Vec<str>, seed: u64) -> Vec<str> {
+    let out: Vec<str> = ["-test.count=1", "-test.timeout=60s", "-test.paniconexit0", "-test.shuffle=$seed"]
+    if !tests.is_empty() { out.push("-test.run=${hunt_pattern(tests[0])}") }
+    out
+}
+
+/// 同じ失敗を出すためのコマンド。
+pub fn hunt_command(pkg: str, tests: Vec<str>, seed: u64) -> str {
+    if tests.is_empty() { return "go test -count=1 -shuffle=$seed $pkg" }
+    // 1つだけなら順番は関係ない。繰り返して待つ。
+    "go test -count=$HUNT_RUNS -failfast -run '${hunt_pattern(tests[0])}' $pkg"
+}
+
+/// 1つ分の実行。
+priv struct Round {
+    n: u64,
+    child: std.sys.IoChild,
+    out: std.bytes.Bytes,
+    eof: bool = false,
+}
+
+priv enum HuntStop { Changed(TestCmd), Closed, Asked }
+
+/// 指示が来ていれば、探すのをやめる理由。
+priv fn hunt_stop(cmds: std.sync.Channel<TestCmd>) -> Option<HuntStop> {
+    match cmds.try_recv() {
+        .Ok(.StopHunt) => .Some(.Asked),
+        .Ok(next) => .Some(.Changed(next.clone())),
+        .Err(.Closed) => .Some(.Closed),
+        .Err(_) => .None,
+    }
+}
+
+/// 終わるまで待つ。指示が来たら途中でやめる。
+priv fn run_tool(root: str, args: Vec<str>, cmds: std.sync.Channel<TestCmd>) -> Result<std.sys.Output, HuntStop> needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.Command { args: args.clone(), cwd: root.clone(), ..std.sys.command("go") }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, ..std.sys.SpawnOptions.piped() })?
+    let out = std.bytes.Bytes.new()
+    loop {
+        if hunt_stop(cmds) is .Some(why) { std.sys.IoChild.abort(move child); return .Err(why) }
+        let n: Option<u64> = try { .Some(child.read_stdout_within(mut out, 100_000_000)?) } catch {
+            std.sys.IoError { kind, .. } => if kind is .TimedOut { .None } else { .Some(0) },
+        }
+        if n is .Some(k) && k == 0 { break }
+    }
+    let o = std.sys.IoChild.close(move child)?
+    o.stdout = std.text.from_utf8_lossy(out.view_of())
+    .Ok(o)
+}
+
+/// 見つかるか、回数か時間を使い切るまで動かす。やめる指示が来たら、それを返す。
+pub fn run_hunt(
+    root: str,
+    tmp: str,
+    t: TestTarget,
+    cmds: std.sync.Channel<TestCmd>,
+    out: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+) -> RunEnd needs { std.sys.Process, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } {
+    let name = if t.tests.is_empty() { "" } else { t.tests[0].clone() }
+    tell(out, waker, .Test(.Hunt(.Begin { pkg: t.pkg.clone(), name, total: HUNT_RUNS })))
+    let dir = std.r#test.TempDir.new_in(tmp, "devdeck-hunt") catch {
+        std.sys.IoError { kind, .. } => {
+            tell(out, waker, .Test(.Hunt(.End { done: 0, end: .Stopped("作業用のフォルダを作れません: ${io_text(kind)}") })))
+            return .Done
+        }
+    }
+    let bin = std.path.join(dir.path(), "pkg.test")
+    let done: u64 = 0
+    let (end, next) = hunt_rounds(root, t, bin, cmds, out, waker, mut done) catch {
+        std.sys.IoError { kind, .. } => (HuntEnd.Stopped("動かせません: ${io_text(kind)}"), RunEnd.Done),
+    }
+    std.r#test.TempDir.close_quiet(move dir)
+    tell(out, waker, .Test(.Hunt(.End { done, end })))
+    next
+}
+
+/// 失敗の説明は最後に出るので、後ろを残す。
+priv fn keep_tail(mut b: std.bytes.Bytes) {
+    let raw = b.view_of()
+    let tail = std.bytes.Bytes.new()
+    tail.push_bytes(raw[raw.len() - HUNT_OUTPUT..raw.len()])
+    b = move tail
+}
+
+priv fn stopped(why: HuntStop) -> (HuntEnd, RunEnd) {
+    match why {
+        .Asked => (HuntEnd.Stopped("やめました"), RunEnd.Done),
+        .Closed => (HuntEnd.Stopped("やめました"), RunEnd.Stop),
+        .Changed(cmd) => (HuntEnd.Stopped("ほかのテストを動かすため、やめました"), RunEnd.Changed(cmd.clone())),
+    }
+}
+
+priv fn hunt_rounds(
+    root: str,
+    t: TestTarget,
+    bin: str,
+    cmds: std.sync.Channel<TestCmd>,
+    out: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+    mut done: u64,
+) -> (HuntEnd, RunEnd) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, terminal.TermWakeSys } fails { std.sys.IoError } {
+    // テストは、パッケージのフォルダで動かす決まり。
+    let cwd = ""
+    match run_tool(root, ["list", "-f", "{{.Dir}}", t.pkg.clone()], cmds)? {
+        .Err(why) => return stopped(why),
+        .Ok(o) => { if exit_ok(o) { cwd = o.stdout.trim().clone() } else { return (.Stopped(o.stderr.clone()), .Done) } }
+    }
+    match run_tool(root, ["test", "-c", "-o", bin.clone(), t.pkg.clone()], cmds)? {
+        .Err(why) => return stopped(why),
+        .Ok(o) => { if !exit_ok(o) { return (.Stopped("ビルドできません\n${o.stderr}"), .Done) } }
+    }
+    if !std.sys.Fs.exists(bin)? { return (.Stopped("このパッケージにはテストがありません"), .Done) }
+
+    let live = Vec.new_linear<Round>()
+    let started: u64 = 0
+    let result: Option<(HuntEnd, RunEnd)> = .None
+    let until = std.sys.Clock.now() + HUNT_NS
+    while result is .None {
+        if hunt_stop(cmds) is .Some(why) { result = .Some(stopped(why)); break }
+        if std.sys.Clock.now() > until { result = .Some((HuntEnd.Clean, RunEnd.Done)); break }
+        while live.len() < HUNT_WIDTH && started < HUNT_RUNS {
+            started += 1
+            let cmd = std.sys.Command { args: round_args(t.tests, started), cwd: cwd.clone(), ..std.sys.command(bin) }
+            let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, ..std.sys.SpawnOptions.piped() }) catch {
+                std.sys.IoError { kind, .. } => { result = .Some((HuntEnd.Stopped("動かせません: ${io_text(kind)}"), RunEnd.Done)); break }
+            }
+            live.push_linear(Round { n: started, child: move child, out: std.bytes.Bytes.new() })
+        }
+        if live.is_empty() { if result is .None { result = .Some( (HuntEnd.Clean, RunEnd.Done)) }; break }
+        let before = done
+        // 後ろから見れば、入れ替わってきた分をもう一度見ることがない。
+        let i = live.len()
+        while i > 0 && result is .None {
+            i -= 1
+            let r = live.swap_remove(i) catch { std.NotFound { .. } => break }
+            let n: Option<u64> = try { .Some(r.child.read_stdout_within(mut r.out, 10_000_000)?) } catch {
+                std.sys.IoError { kind, .. } => if kind is .TimedOut { .None } else { .Some(0) },
+            }
+            if r.out.len() > HUNT_OUTPUT * 2 { keep_tail(mut r.out) }
+            if !(n is .Some(k) && k == 0) { live.push_linear(move r); continue }
+            let ended = r.n
+            let text = std.text.from_utf8_lossy(r.out.view_of())
+            let o = std.sys.IoChild.close(move r.child) catch { std.sys.IoError { .. } => continue }
+            done += 1
+            if !exit_ok(o) {
+                text.push(o.stderr)
+                result = .Some((HuntEnd.Failed { round: ended, command: hunt_command(t.pkg, t.tests, ended), output: text }, RunEnd.Done))
+            }
+        }
+        if done != before { tell(out, waker, .Test(.Hunt(.Done(done)))) }
+    }
+    // 失敗が見つかったか、やめることになったので、残りを止める。
+    Vec.drain_with(move live) { move r => std.sys.IoChild.abort(move r.child) }
+    result ?? (HuntEnd.Clean, RunEnd.Done)
+}

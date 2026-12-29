@@ -112,6 +112,10 @@ pub fn App.as_moments(a: App) -> Vec<Moment> {
         out.push(Moment { at: a.now, msg: .Test(.Events(events)) })
         if !a.tests.running { out.push(Moment { at: a.now, msg: .Test(.End { finished: true, trouble: a.tests.tree.trouble.clone() }) }) }
     }
+    if a.tests.hunt is .Some(h) {
+        out.push(Moment { at: a.now, msg: .Test(.Hunt(.Begin { pkg: h.pkg.clone(), name: h.name.clone(), total: h.total })) })
+        out.push(Moment { at: a.now, msg: .Test(.Hunt(if h.end is .Some(end) { HuntMsg.End { done: h.done, end: end.clone() } } else { HuntMsg.Done(h.done) })) })
+    }
     if !a.hooks.items.is_empty() { out.push(Moment { at: a.now, msg: .Hook(.Loaded(a.hooks.items.clone())) }) }
     if a.hooks.listening { out.push(Moment { at: a.now, msg: .Hook(.Listening) }) }
     if !a.hooks.trouble.is_empty() { out.push(Moment { at: a.now, msg: .Hook(.Trouble(a.hooks.trouble.clone())) }) }

@@ -15,6 +15,8 @@ pub struct TestsView {
     /// 一度でも実行したか。
     pub ever: bool = false,
     priv dirty: bool = false,
+    /// 最後に行った、不安定なテスト探し。
+    pub hunt: Option<Hunt> = .None,
 }
 
 pub fn TestsView.new(dir: str) -> TestsView { TestsView { dir: dir.clone(), tree: TestTree.new() } }
@@ -29,6 +31,14 @@ pub fn TestsView.apply(mut t: TestsView, move msg: TestMsg) {
         }
         .Events(events) => { for e in events { t.tree.apply(e) } }
         .Stderr(text) => t.tree.apply_stderr(text),
+        .Hunt(m) => {
+            match move m {
+                .Begin { pkg, name, total } => { t.hunt = .Some(Hunt { pkg, name, total }) }
+                .Done(n) => { if t.hunt is .Some(h) { t.hunt = .Some(Hunt { done: n, ..h.clone() }) } }
+                .End { done, end } => { if t.hunt is .Some(h) { t.hunt = .Some(Hunt { done, end: .Some(end), ..h.clone() }) } }
+            }
+            return
+        }
         .End { finished, trouble } => {
             t.running = false
             t.tree.end(finished)
@@ -114,8 +124,38 @@ pub fn TestsView.toggle_open(mut t: TestsView) {
     if t.sel is .Some(i) { t.set_open(!t.tree.is_open(i)) }
 }
 
+pub fn TestsView.hunting(t: TestsView) -> bool { t.hunt is .Some(h) && h.end is .None }
+
+/// 選んでいるテスト。まとまりを選んでいるときは、その中のすべて。
+pub fn TestsView.hunt_target(t: TestsView) -> Option<TestTarget> {
+    let i = t.sel?
+    if t.tree.nodes[i].state == TestState.BuildFail { return .None }
+    let name = t.tree.nodes[i].name
+    let tests: Vec<str> = []
+    if !name.is_empty() { tests.push(name.clone()) }
+    .Some(TestTarget { pkg: t.tree.nodes[i].pkg.clone(), tests })
+}
+
+/// 選んでいる節の、不安定なテスト探しの結果。
+priv fn TestsView.hunt_lines(t: TestsView) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    if t.hunt is .Some(h) && t.sel is .Some(i) && t.tree.nodes[i].pkg == h.pkg && t.tree.nodes[i].name == h.name && h.end is .Some(end) {
+        match end {
+            .Clean => out.push(("${h.done} 回動かして、一度も失敗しませんでした", false)),
+            .Stopped(why) => { for l in std.text.lines(why) { out.push((l.clone(), false)) } }
+            .Failed { round, command, output } => {
+                out.push(("${round} 回目に失敗しました（${h.done} 回が終わったところで停止）", true))
+                out.push(("  $command", false))
+                for l in std.text.lines(output) { out.push((clean_text(std.bytes.of_str(l)), false)) }
+            }
+        }
+        out.push(("── ここから、いつもの実行の出力", false))
+    }
+    out
+}
+
 pub fn TestsView.scroll(mut t: TestsView, delta: i64, rows: u64) {
-    if t.sel is .Some(i) { t.out_at = scroll_pos(t.out_at, delta, t.tree.nodes[i].output.first(), t.tree.nodes[i].output.end(), rows) }
+    if t.sel is .Some(i) { t.out_at = scroll_pos(t.out_at, delta, t.tree.nodes[i].output.first(), t.tree.nodes[i].output.end() + t.hunt_lines().len(), rows) }
 }
 
 pub fn TestsView.count_text(t: TestsView) -> str {
@@ -129,7 +169,7 @@ pub fn TestsView.count_text(t: TestsView) -> str {
 /// タブに付ける印。
 pub fn TestsView.badge(t: TestsView) -> str {
     let bad = t.tree.count.failed + t.tree.count.broken
-    if t.running { "…" } else if bad > 0 { "✕$bad" } else if t.ever && t.tree.count.passed > 0 { "✓" } else { "" }
+    if t.running || t.hunting() { "…" } else if bad > 0 { "✕$bad" } else if t.ever && t.tree.count.passed > 0 { "✓" } else { "" }
 }
 
 priv fn state_mark(s: TestState, th: tui.Theme) -> (str, tui.InkPen) {
@@ -192,9 +232,18 @@ priv fn draw_output(t: TestsView, mut v: tui.View<Msg>, rows: u64) {
             }
             v.divider(foreground: th.border)
             let first = n.output.first()
-            let top = pos_top(t.out_at, first, n.output.end(), rows)
-            if n.output.end() == first { v.text("出力はありません", foreground: th.quiet.foreground) }
-            for k in top..std.num.min<u64>(top + rows, n.output.end()) { draw_segs(mut v, n.output.line(k)) }
+            let extra = t.hunt_lines()
+            let end = n.output.end() + extra.len()
+            let top = pos_top(t.out_at, first, end, rows)
+            if end == first { v.text("出力はありません", foreground: th.quiet.foreground) }
+            for k in top..std.num.min<u64>(top + rows, end) {
+                if k - first < extra.len() {
+                    let (line, bad) = extra[k - first]
+                    v.text(line, height: .fixed(1), width: .Fill, foreground: if bad { th.danger.foreground } else { th.text.foreground })
+                } else {
+                    draw_segs(mut v, n.output.line(k - extra.len()))
+                }
+            }
         } else if !t.ever {
             v.text("${t.dir} の .go を保存すると、そのパッケージのテストが動きます。", foreground: th.text.foreground, wrap: true)
             v.text("変更したパッケージを使っている側のテストは動きません。a ですべて実行します。", foreground: th.quiet.foreground, wrap: true)
@@ -212,6 +261,8 @@ pub fn TestsView.draw(mut t: TestsView, mut v: tui.View<Msg>) {
         v.row(width: .Fill, height: .fixed(1), gap: 2, padding: .x(1)) { v =>
             if t.running {
                 v.text("実行中 ${t.label}", foreground: th.warn.foreground, height: .fixed(1), width: .Fill)
+            } else if t.hunt is .Some(h) && h.end is .None {
+                v.text("繰り返しています ${hunt_label(h.pkg, h.name)}  ${h.done}/${h.total} 回  F でやめる", foreground: th.warn.foreground, height: .fixed(1), width: .Fill)
             } else {
                 v.text(if t.ever { t.label } else { "まだ実行していません" }, foreground: th.quiet.foreground, height: .fixed(1), width: .Fill)
             }
