@@ -3,7 +3,7 @@ class Devdeck < Formula
   desc "Run development processes and read their logs in one terminal screen"
   homepage "https://github.com/AI1411/devdeck"
   url "https://github.com/AI1411/devdeck.git", revision: "d5618e4a45fd0bfaf2c077b499b2d8990f0dfd89"
-  version "0.2.0"
+  version "0.1.0"
 
   depends_on arch: :arm64
   depends_on macos: :sequoia
