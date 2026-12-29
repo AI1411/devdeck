@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 root=$PWD
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
-sources=$(ls ./*.blood | grep -v -e _tests.blood -e player_data.blood -e reportfile.blood -e main.blood -e mcpserver.blood -e package.blood)
+sources=$(ls ./*.blood | grep -v -e _tests.blood -e player_data.blood -e reportfile.blood -e main.blood -e mcpserver.blood -e plugin.blood -e package.blood)
 # shellcheck disable=SC2086
 cp $sources "$dir/"
 cp web/exports.blood.txt "$dir/exports.blood"

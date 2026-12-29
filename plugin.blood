@@ -1,0 +1,274 @@
+/// Lua のプラグイン。プロセスの出力を、記録と画面に渡す前に書き換える。
+///
+/// `pkg/lua` は権限を1つも持たないので、Lua からファイル、通信、プロセス、環境変数は使えない。
+/// 1回に実行できる量とメモリには上限がある。
+namespace devdeck
+
+/// `on_line` や `view` の1回に使える量。
+priv const PLUGIN_LIMITS: lua.Limits = lua.Limits { max_steps: 200_000, max_mem_bytes: 33_554_432 }
+
+/// この回数ごとに、使わなくなった Lua のメモリを片付ける。
+priv const COLLECT_EVERY: u64 = 256
+
+/// 改行を待つ長さの上限。`LogBuf` が1行を区切る長さと同じ。
+priv const HELD_MAX: u64 = 8192
+
+/// 集計を作り直す間隔。
+priv const VIEW_NS: u64 = 500_000_000
+
+/// `view()` から受け取る行数の上限。
+priv const VIEW_LINES: u64 = 500
+
+/// 動いているプラグイン。
+pub struct Plugin {
+    vm: lua.Vm,
+    has_line: bool,
+    has_view: bool,
+    calls: u64 = 0,
+}
+
+priv fn why_text(e: lua.Error) -> str {
+    if e.kind == lua.ErrorKind.Limit { "1回に使える量の上限を超えました（${clean_text(std.bytes.of_str(e.message))}）" } else { clean_text(std.bytes.of_str(e.message)) }
+}
+
+/// 読み込んで、一番外側の処理を1回動かす。
+pub fn Plugin.load(source: str) -> Plugin fails { lua.Error } {
+    let vm = lua.Vm.with_limits(PLUGIN_LIMITS)?
+    let _ = vm.run(lua.compile(std.bytes.of_str(source), PLUGIN_LIMITS)?)?
+    let has_line = vm.get_global("on_line")? is .Function
+    let has_view = vm.get_global("view")? is .Function
+    if !has_line && !has_view { fail lua.Error.host("on_line も view もありません") }
+    let _ = vm.take_output()
+    Plugin { vm: move vm, has_line, has_view }
+}
+
+priv fn Plugin.tidy(mut p: Plugin) {
+    let _ = p.vm.take_output()
+    p.calls += 1
+    if p.calls % COLLECT_EVERY == 0 { p.vm.collect() }
+}
+
+/// 1行を渡す。隠すなら `.None`。何も返さなければ、そのまま出す。
+pub fn Plugin.line(mut p: Plugin, process: str, line: str) -> Option<str> fails { lua.Error } {
+    let got = p.vm.call("on_line", [lua.Value.from_str(process), lua.Value.from_str(line)])?
+    p.tidy()
+    match got {
+        .Nil | .Bool(true) => .Some(line.clone()),
+        .Bool(false) => .None,
+        .Str(bytes) => .Some(std.text.from_utf8_lossy(bytes)),
+        other => fail lua.Error.host("on_line が ${other.type_name()} を返しました。文字列か false を返してください"),
+    }
+}
+
+pub fn Plugin.view(mut p: Plugin) -> Vec<str> fails { lua.Error } {
+    let got = p.vm.call("view", [])?
+    p.tidy()
+    let out: Vec<str> = []
+    match got {
+        .Nil => {}
+        .Str(bytes) => { for l in std.text.lines(std.text.from_utf8_lossy(bytes)) { if out.len() < VIEW_LINES { out.push(clean_text(std.bytes.of_str(l))) } } }
+        .Table(entries) => {
+            // 1 から続く番号の分だけを、順に取り出す。
+            for n in 1u64..entries.len() + 1 {
+                let found: Option<str> = .None
+                for e in entries {
+                    if e.key.as_num() is .Some(k) && k == n.to_f64() {
+                        found = match e.value {
+                            .Str(bytes) => .Some(clean_text(bytes)),
+                            .Num(x) => .Some(if e.value.as_i64() is .Some(n) { "$n" } else { "$x" }),
+                            _ => fail lua.Error.host("view が返した表の $n 番目が文字列ではありません"),
+                        }
+                    }
+                }
+                if found is .Some(l) { out.push(l.clone()) } else { break }
+                if out.len() >= VIEW_LINES { break }
+            }
+        }
+        other => fail lua.Error.host("view が ${other.type_name()} を返しました。文字列の表を返してください"),
+    }
+    out
+}
+
+/// 書いた順に通すプラグインと、改行を待っている出力。
+pub struct Filter {
+    /// 止まったものは `.None`。
+    plugins: Vec<Option<Plugin>>,
+    /// 最後に知らせた集計。
+    shown: Vec<Vec<str>>,
+    names: Vec<str>,
+    held: Vec<Vec<u8>>,
+    /// 止まったことの知らせ。
+    news: Vec<TallyMsg> = [],
+}
+
+/// `sources` は、読めなかったら理由。
+pub fn Filter.new(names: Vec<str>, sources: Vec<Result<str, str>>) -> Filter {
+    let f = Filter { plugins: [], shown: [], names: names.clone(), held: [] }
+    for _ in names { f.held.push([]) }
+    for i in 0..sources.len() {
+        f.shown.push([])
+        match sources[i] {
+            .Ok(s) => {
+                f.plugins.push(try { .Some(Plugin.load(s)?) } catch {
+                    lua.Error { kind, message } => {
+                        f.news.push(.Broken { nth: i, why: why_text(lua.Error { kind, message: message.clone() }) })
+                        .None
+                    }
+                })
+            }
+            .Err(why) => {
+                f.plugins.push(.None)
+                f.news.push(.Broken { nth: i, why: why.clone() })
+            }
+        }
+    }
+    f
+}
+
+/// まだ動いている `on_line` があるか。
+priv fn Filter.edits(f: Filter) -> bool {
+    for p in f.plugins { if p is .Some(x) && x.has_line { return true } }
+    false
+}
+
+/// 改行を除いた1行を、順に通す。書き換えがなければ、色を残すために元のバイト列を返す。
+priv fn Filter.one(mut f: Filter, proc: u64, raw: [u8], mut out: Vec<u8>, newline: bool) {
+    let buf = LogBuf.new()
+    buf.push(raw)
+    let before = buf.open_line()
+    let line = before.clone()
+    for i in 0..f.plugins.len() {
+        let held = std.mem.take(mut f.plugins[i])
+        if move held is .Some(p) {
+            if !p.has_line { f.plugins[i] = .Some(move p); continue }
+            let next: Option<Option<str>> = try { .Some(p.line(f.names[proc], line)?) } catch {
+                lua.Error { kind, message } => {
+                    // この行は元のまま出し、以後このプラグインは使わない。
+                    f.news.push(.Broken { nth: i, why: why_text(lua.Error { kind, message: message.clone() }) })
+                    .None
+                }
+            }
+            if next is .Some(n) {
+                f.plugins[i] = .Some(move p)
+                if n is .Some(text) { line = text.clone() } else { return }
+            }
+        }
+    }
+    if line == before {
+        for b in raw { out.push(b) }
+    } else {
+        // 前の行から続く色は、書き換えた行には付けない。
+        for b in std.bytes.of_str("\x1b[0m") { out.push(b) }
+        for b in std.bytes.of_str(line) { out.push(b) }
+    }
+    if newline { out.push('\n') }
+}
+
+/// 届いた出力のうち、画面に渡す分を返す。改行がまだの分は、次まで持っておく。
+pub fn Filter.feed(mut f: Filter, proc: u64, bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if proc >= f.held.len() { return bytes.to_vec() }
+    let held = std.mem.take(mut f.held[proc])
+    let live = f.edits()
+    for b in bytes {
+        if live && b == '\n' {
+            f.one(proc, held, mut out, true)
+            held.clear()
+            live = f.edits()
+            continue
+        }
+        held.push(b)
+        // UTF-8 の途中では区切らない。
+        if live && held.len() >= HELD_MAX && b < 0x80u8 { f.one(proc, held, mut out, false); held.clear(); live = f.edits() }
+    }
+    if !live { for b in held { out.push(b) }; held.clear() }
+    f.held[proc] = held
+    out
+}
+
+/// 改行を待たずに、持っている分を返す。
+pub fn Filter.flush(mut f: Filter, proc: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if proc >= f.held.len() || f.held[proc].is_empty() { return out }
+    let held = std.mem.take(mut f.held[proc])
+    f.one(proc, held, mut out, false)
+    out
+}
+
+/// 止まったことの知らせと、前から変わった集計。
+pub fn Filter.tallies(mut f: Filter) -> Vec<TallyMsg> {
+    let fresh: Vec<TallyMsg> = []
+    for i in 0..f.plugins.len() {
+        let held = std.mem.take(mut f.plugins[i])
+        if move held is .Some(p) {
+            if !p.has_view { f.plugins[i] = .Some(move p); continue }
+            let got: Option<Vec<str>> = try { .Some(p.view()?) } catch {
+                lua.Error { kind, message } => {
+                    f.news.push(.Broken { nth: i, why: why_text(lua.Error { kind, message: message.clone() }) })
+                    .None
+                }
+            }
+            if got is .Some(lines) {
+                f.plugins[i] = .Some(move p)
+                if lines != f.shown[i] {
+                    f.shown[i] = lines.clone()
+                    fresh.push(.Lines { nth: i, lines: lines.clone() })
+                }
+            }
+        }
+    }
+    let out = std.mem.take(mut f.news)
+    for m in fresh { out.push(m.clone()) }
+    out
+}
+
+priv fn read_plugin(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    try { .Ok(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { kind, .. } => .Err("$path を読めません: ${io_text(kind)}"),
+        std.Malformed { .. } => .Err("$path を UTF-8 で保存してください"),
+    }
+}
+
+/// `raw` に届いたものを、プラグインに通して `out` に渡す。Lua はこのタスクの中だけで動く。
+pub fn run_plugins(
+    names: Vec<str>,
+    paths: Vec<str>,
+    raw: std.sync.Channel<Msg>,
+    out: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+) needs { std.sys.Clock, std.sys.Fs, terminal.TermWakeSys } {
+    let sources: Vec<Result<str, str>> = []
+    for p in paths { sources.push(read_plugin(p)) }
+    let f = Filter.new(names, sources)
+    let stale = true
+    let at: u64 = 0
+    while true {
+        if stale && std.sys.Clock.now() - at >= VIEW_NS {
+            for m in f.tallies() { tell(out, waker, .Tally(m.clone())) }
+            stale = false
+            at = std.sys.Clock.now()
+        }
+        // 集計が古いままなら、出力が止まっても作り直しに来る。
+        let got = raw.recv_timeout(if stale { VIEW_NS } else { 3_600_000_000_000 })
+        match move got {
+            .Ok(.Output { proc, bytes }) => {
+                let rest = f.feed(proc, bytes)
+                if !rest.is_empty() { tell(out, waker, .Output { proc, bytes: rest }) }
+                stale = true
+            }
+            .Ok(m) => {
+                // お知らせや終了より前に出たものは、改行がなくても先に出す。
+                let who: Option<u64> = match m { .Notice { proc, .. } | .Changed { proc, .. } => .Some(proc), _ => .None }
+                if who is .Some(proc) {
+                    let rest = f.flush(proc)
+                    if !rest.is_empty() { tell(out, waker, .Output { proc, bytes: rest }); stale = true }
+                }
+                let last = m is .AllStopped
+                tell(out, waker, m)
+                if last { return }
+            }
+            .Err(std.sync.RecvTimeoutError.Closed) => return,
+            .Err(_) => {}
+        }
+    }
+}

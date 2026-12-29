@@ -186,6 +186,9 @@ priv fn new_deck(file: str, cfg: Config, go_dir: str, db_url: str) -> Deck needs
     let app = App.new(file, cfg.procs)
     app.tests = TestsView.new(go_dir)
     app.hooks = HooksView.new(cfg.webhook)
+    let plugins: Vec<str> = []
+    for p in cfg.plugins { plugins.push(std.path.file_name(p) catch { std.NotFound { .. } => p.clone() }) }
+    app.tally = TallyView.new(plugins)
     if cfg.db_env is .Some(name) {
         app.db = DbView { env: name.clone() }
         if db_url.is_empty() {
@@ -216,6 +219,7 @@ priv fn side_jobs(
     go_dir: str,
     tmp: str,
     db_url: str,
+    raw: std.sync.Channel<Msg>,
     stop: std.sync.Channel<u8>,
     tests: std.sync.Channel<TestCmd>,
     replays: std.sync.Channel<HookCmd>,
@@ -227,11 +231,16 @@ priv fn side_jobs(
 } {
     let hooks = hook_dir(cfg.base_dir)
     let plan = break_plan_of(cfg)
+    let names: Vec<str> = []
+    for p in cfg.procs { names.push(p.name.clone()) }
     scope {
         let jobs: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
         if !go_dir.is_empty() {
             jobs.push(fork { test_worker(go_dir, tmp, tests, inbox, waker) })
             jobs.push(fork { watch_go(go_dir, stop, tests, inbox, waker) })
+        }
+        if !cfg.plugins.is_empty() {
+            jobs.push(fork { run_plugins(names, cfg.plugins, raw, inbox, waker) })
         }
         if cfg.mcp { jobs.push(fork { peek_server(cfg.base_dir, stop, answers, inbox, waker) }) }
         if cfg.webhook is .Some(w) {
@@ -284,17 +293,24 @@ priv fn run_deck(file: str, cfg: Config) -> u8 needs {
     // 上限を付けて、画面が追いつかないときは子プロセスの出力側を待たせる。
     let inbox = std.sync.Channel.new<Msg>(256)
     defer std.sync.Channel.release(move inbox)
+    // プラグインに通す前の出力。プラグインがなければ使わない。
+    let raw = std.sync.Channel.new<Msg>(256)
+    defer std.sync.Channel.release(move raw)
+    let plain = cfg.plugins.is_empty()
     let specs = cfg.procs.clone()
     let log_dir = cfg.log_dir.clone()
 
     scope {
-        let worker = fork { supervise(specs, cmds, inbox, ui_waker, pollers, pty.WinSize.new(24, 80), probes, log_dir) }
+        let worker = fork {
+            let size = pty.WinSize.new(24, 80)
+            if plain { supervise(specs, cmds, inbox, ui_waker, pollers, size, probes, log_dir) } else { supervise(specs, cmds, raw, ui_waker, pollers, size, probes, log_dir) }
+        }
         // 返事の遅い相手が1つあっても、ほかの確認が進むようにする。
         let probers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
         for _ in 0u64..3 { probers.push(fork { probe_worker(probes, cmds, kick) }) }
         let watcher = fork { watch_files(specs, stop, cmds, kick, inbox, ui_waker) }
         let meter = fork { watch_stats(stop, inbox, ui_waker) }
-        let side = fork { side_jobs(cfg, go_dir, tmp, db_url, stop, tests, replays, answers, inbox, ui_waker) }
+        let side = fork { side_jobs(cfg, go_dir, tmp, db_url, raw, stop, tests, replays, answers, inbox, ui_waker) }
         let status = tui.run(
             mut rt, mut deck, config, wake, inbox,
             { mut d, mut v =>
@@ -319,6 +335,7 @@ priv fn run_deck(file: str, cfg: Config) -> u8 needs {
         )
         // 画面が先に閉じた場合も、子プロセスを止めてから終わる。
         std.sync.Channel.close(inbox)
+        std.sync.Channel.close(raw)
         std.sync.Channel.close(cmds)
         std.sync.Channel.close(probes)
         std.sync.Channel.close(tests)

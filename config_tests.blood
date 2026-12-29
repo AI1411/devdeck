@@ -80,3 +80,12 @@ test "reads restart, watch and log" {
     assert config_message(named("a", "watch = { ignore = [] }")).contains("paths")
     assert config_message(cat([named("a", ""), "[log]\n"])).contains("log_dir")
 }
+
+test "reads plugins and mcp" {
+    let cfg = parse_config(cat([named("a", ""), "[[plugin]]\nfile = \"a.lua\"\n[[plugin]]\nfile = \"/x/b.lua\"\n[mcp]\n"]), "/w")?
+    assert cfg.plugins == ["/w/a.lua", "/x/b.lua"].to_vec() && cfg.mcp
+    assert config_message(cat([named("a", ""), "[[plugin]]\n"])).contains("file")
+    assert config_message(cat([named("a", ""), "[[plugin]]\nfile = \"a.lua\"\nname = \"x\"\n"])).contains("plugin[1].name")
+    assert config_message(cat([named("a", ""), "[plugin]\nfile = \"a.lua\"\n"])).contains("[[plugin]]")
+    assert config_message(cat([named("a", ""), "[mcp]\nport = 1\n"])).contains("mcp.port")
+}

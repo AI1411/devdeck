@@ -20,6 +20,7 @@ pub struct ReportHead {
     pub hook_forward: str = "",
     pub db_env: str = "",
     pub db_label: str = "",
+    pub plugins: Vec<str> = [],
     /// 書き出した時刻と、壁時計に直す差。
     pub now: u64,
     pub offset_ns: i64,
@@ -122,6 +123,11 @@ pub fn App.as_moments(a: App) -> Vec<Moment> {
     }
     if a.hooks.listening { out.push(Moment { at: a.now, msg: .Hook(.Listening) }) }
     if !a.hooks.trouble.is_empty() { out.push(Moment { at: a.now, msg: .Hook(.Trouble(a.hooks.trouble.clone())) }) }
+    for i in 0..a.tally.items.len() {
+        let t = a.tally.items[i]
+        if !t.lines.is_empty() { out.push(Moment { at: a.now, msg: .Tally(.Lines { nth: i, lines: t.lines.clone() }) }) }
+        if !t.broken.is_empty() { out.push(Moment { at: a.now, msg: .Tally(.Broken { nth: i, why: t.broken.clone() }) }) }
+    }
     if a.db.ever { out.push(Moment { at: a.now, msg: .Db(.Rows { rows: a.db.rows.clone(), at_ns: a.db.ok_ns }) }) }
     if !a.db.down.is_empty() { out.push(Moment { at: a.now, msg: .Db(.Down { why: a.db.down.clone(), retry_at: a.db.retry_at }) }) }
     out
@@ -138,7 +144,7 @@ pub fn Deck.encode(d: Deck, now: u64) -> std.bytes.Bytes {
     let head = ReportHead {
         version: REPORT_VERSION, source: d.app.source.clone(), procs,
         test_dir: d.app.tests.dir.clone(), hook_port: d.app.hooks.port, hook_forward: d.app.hooks.forward.clone(),
-        db_env: d.app.db.env.clone(), db_label: d.app.db.label.clone(),
+        db_env: d.app.db.env.clone(), db_label: d.app.db.label.clone(), plugins: d.app.tally.names(),
         now, offset_ns: d.offset_ns, open_at: at.saturating_sub(h.dropped), tab, selected, before: before.len(), count: h.end() - h.dropped,
     }
     let out = std.bytes.Bytes.new()
@@ -189,6 +195,7 @@ pub fn decode_report(raw: [u8]) -> (Deck, ReportHead) fails { std.Malformed } {
     app.tests = TestsView.new(head.test_dir)
     app.hooks.port = head.hook_port
     app.hooks.forward = head.hook_forward.clone()
+    app.tally = TallyView.new(head.plugins)
     app.db = DbView { env: head.db_env.clone(), label: head.db_label.clone() }
     for _ in 0..head.before {
         let m = take_frame(raw, mut at)?
