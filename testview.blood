@@ -17,6 +17,8 @@ pub struct TestsView {
     priv dirty: bool = false,
     /// 最後に行った、不安定なテスト探し。
     pub hunt: Option<Hunt> = .None,
+    /// 右側に出している行と、目立たせるか。
+    priv lines: Vec<(Vec<Seg>, bool)> = [],
 }
 
 pub fn TestsView.new(dir: str) -> TestsView { TestsView { dir: dir.clone(), tree: TestTree.new() } }
@@ -154,8 +156,21 @@ priv fn TestsView.hunt_lines(t: TestsView) -> Vec<(str, bool)> {
     out
 }
 
+/// 右側に出す行を、横幅に合わせて作る。
+priv fn TestsView.build(mut t: TestsView, width: u64) {
+    let out: Vec<(Vec<Seg>, bool)> = []
+    if t.sel is .Some(i) {
+        for l in t.hunt_lines() {
+            for row in wrap_segs([Seg { text: l.0.clone(), style: tui.Style.plain() }], width) { out.push((row.clone(), l.1)) }
+        }
+        let n = t.tree.nodes[i].output
+        for k in n.first()..n.end() { for row in wrap_segs(n.line(k), width) { out.push((row.clone(), false)) } }
+    }
+    t.lines = out
+}
+
 pub fn TestsView.scroll(mut t: TestsView, delta: i64, rows: u64) {
-    if t.sel is .Some(i) { t.out_at = scroll_pos(t.out_at, delta, t.tree.nodes[i].output.first(), t.tree.nodes[i].output.end() + t.hunt_lines().len(), rows) }
+    if t.sel is .Some(_) { t.out_at = scroll_pos(t.out_at, delta, 0, t.lines.len(), rows) }
 }
 
 pub fn TestsView.count_text(t: TestsView) -> str {
@@ -231,17 +246,14 @@ priv fn draw_output(t: TestsView, mut v: tui.View<Msg>, rows: u64) {
                 v.text(millis_text(n.elapsed_ms), foreground: th.quiet.foreground, height: .fixed(1))
             }
             v.divider(foreground: th.border)
-            let first = n.output.first()
-            let extra = t.hunt_lines()
-            let end = n.output.end() + extra.len()
-            let top = pos_top(t.out_at, first, end, rows)
-            if end == first { v.text("出力はありません", foreground: th.quiet.foreground) }
+            let end = t.lines.len()
+            let top = pos_top(t.out_at, 0, end, rows)
+            if end == 0 { v.text("出力はありません", foreground: th.quiet.foreground) }
             for k in top..std.num.min<u64>(top + rows, end) {
-                if k - first < extra.len() {
-                    let (line, bad) = extra[k - first]
-                    v.text(line, height: .fixed(1), width: .Fill, foreground: if bad { th.danger.foreground } else { th.text.foreground })
+                if t.lines[k].1 {
+                    v.text(plain_text(t.lines[k].0), height: .fixed(1), width: .Fill, foreground: th.danger.foreground)
                 } else {
-                    draw_segs(mut v, n.output.line(k - extra.len()))
+                    draw_segs(mut v, t.lines[k].0)
                 }
             }
         } else if !t.ever {
@@ -257,6 +269,7 @@ pub fn TestsView.draw(mut t: TestsView, mut v: tui.View<Msg>) {
     let rows = v.height().to_u64().saturating_sub(4)
     let cols = v.width().to_u64()
     let width = std.num.clamp<u64>(cols * 45 / 100, 16, 60).to_u16()
+    t.build(cols.saturating_sub(width.to_u64() + 3))
     v.col(width: .Fill, height: .Fill) { v =>
         v.row(width: .Fill, height: .fixed(1), gap: 2, padding: .x(1)) { v =>
             if t.running {
