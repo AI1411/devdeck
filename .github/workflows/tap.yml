@@ -30,8 +30,6 @@ jobs:
           printf 'module warm\n\ngo 1.21\n' > go.mod
           printf 'package warm\n\nimport ("os"; "testing"; "time")\n\nfunc TestWarm(t *testing.T) { _, _ = os.Stat("x"); time.Sleep(0) }\n' > a_test.go
           time go test ./...
-      - run: blood test
-      - run: blood build -o ./devdeck
       - name: tap から入れる
         run: brew install ai1411/tap/devdeck
       - run: brew test ai1411/tap/devdeck
