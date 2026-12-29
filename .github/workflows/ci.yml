@@ -59,6 +59,14 @@ jobs:
       - run: blood build -o ./devdeck
       - name: 端末で動かす
         run: scripts/smoke.sh ./devdeck
+      - name: PostgreSQL で DB のタブを確かめる
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install postgresql@16
+            scripts/db-smoke.sh ./devdeck "$(brew --prefix postgresql@16)/bin"
+          else
+            scripts/db-smoke.sh ./devdeck
+          fi
       - name: Homebrew で入れる
         if: runner.os == 'macOS'
         run: |

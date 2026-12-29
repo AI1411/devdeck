@@ -85,6 +85,7 @@ pub enum Msg {
     Ports(Option<Vec<PortRow>>),
     Test(TestMsg),
     Hook(HookMsg),
+    Db(DbMsg),
     /// すべてのプロセスが終わり、このタスクも終わる。
     AllStopped,
     /// 一覧の行がクリックされた。
@@ -95,6 +96,8 @@ pub enum Msg {
     PickTest(u64),
     /// Webhook の行がクリックされた。
     PickHook(str),
+    /// DB の行がクリックされた。
+    PickDb { pid: u64, in_locks: bool },
 }
 
 priv struct Slot {

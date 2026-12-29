@@ -1,0 +1,237 @@
+/// PostgreSQL の実行中のクエリとロック待ちを読むタスク。
+namespace devdeck
+
+priv const POLL_NS: u64 = 2_000_000_000
+priv const DB_TIMEOUT_NS: u64 = 4_000_000_000
+priv const STOP_WAIT_NS: u64 = 600_000_000
+priv const WATCH_NS: u64 = 200_000_000
+priv const RETRY_MAX_NS: u64 = 30_000_000_000
+
+/// 1つの接続。
+@derive(Eq, Show)
+pub struct DbRow {
+    pub pid: u64,
+    pub user: str = "",
+    pub app: str = "",
+    pub state: str = "",
+    pub query: str = "",
+    /// 今のクエリの開始から。
+    pub query_ms: u64 = 0,
+    /// トランザクションの開始から。始めていなければ `.None`。
+    pub xact_ms: Option<u64> = .None,
+    /// ロックを持っていて、この接続を待たせている PID。
+    pub blocked_by: Vec<u64> = [],
+    /// 権限が足りず、内容が見えない。
+    pub hidden: bool = false,
+}
+
+pub enum DbMsg {
+    Rows { rows: Vec<DbRow>, at_ns: u64 },
+    /// つながらない。`retry_at` にもう一度試す。
+    Down { why: str, retry_at: u64 },
+    /// 設定が正しくないので、つながない。
+    Refused(str),
+}
+
+/// 1行も書き換えず、任意のSQLも受け取らない。
+///
+/// `pg_blocking_pids` はロックの管理表を止めて調べるので、待っている接続にだけ使う。
+priv const ACTIVITY_SQL: str = """
+select pid,
+  coalesce(usename::text, ''),
+  coalesce(application_name, ''),
+  coalesce(state, ''),
+  coalesce(left(query, 8000), ''),
+  greatest(0, extract(epoch from clock_timestamp() - query_start) * 1000)::bigint,
+  case when xact_start is not null then greatest(0, extract(epoch from clock_timestamp() - xact_start) * 1000)::bigint end,
+  case when wait_event_type = 'Lock' or query = '<insufficient privilege>'
+    then array_to_string(pg_blocking_pids(pid), ',') else '' end
+from pg_stat_activity
+where pid <> pg_backend_pid() and datname = current_database()
+"""
+
+/// 接続先を検証する。この端末のDBに、暗号化なしでつなぐ場合だけを許す。
+pub fn db_config(url: str) -> pg.Config fails { ConfigError } {
+    let c = pg.Config.from_url(url) catch {
+        // 中身にはURLの一部が入ることがあるので、出さない。
+        _ => fail ConfigError { msg: "PostgreSQL のURLとして読めません（postgres://利用者:パスワード@localhost:5432/DB名 の形）" },
+    }
+    if !(c.host == "localhost" || c.host == "127.0.0.1") {
+        fail ConfigError { msg: "この端末のDB（localhost, 127.0.0.1）だけに接続できます" }
+    }
+    // 書かなければ暗号化なしでつなぐ。外には出ない。
+    if c.sslmode == pg.SslMode.Require || c.sslmode == pg.SslMode.VerifyFull {
+        fail ConfigError { msg: "TLSでの接続には対応していません。sslmode=disable で書いてください" }
+    }
+    pg.Config {
+        host: "127.0.0.1", port: c.port, user: c.user.clone(), password: c.password.clone(), database: c.database.clone(),
+        sslmode: .Disable, application_name: "devdeck",
+        options: "-c statement_timeout=2000 -c lock_timeout=1000 -c default_transaction_read_only=on -c client_encoding=UTF8",
+        connect_timeout_ms: 3000,
+    }
+}
+
+/// 画面に出す接続先。パスワードは含めない。
+pub fn db_label(c: pg.Config) -> str { "${c.user}@${c.host}:${c.port}/${c.database}" }
+
+pub fn db_error_text(e: pg.Error, password: str) -> str {
+    let text = match e {
+        .Server(s) => if s.is_invalid_password() { "認証に失敗しました（利用者名とパスワードを確かめてください）" } else { "${s.message} (${s.code})" },
+        .Io(why) | .Protocol(why) | .Codec(why) | .Tls(why) | .Config(why) => why,
+        .Auth(why) | .Unsupported(why) => "$why（MD5 の認証には対応していません。SCRAM を使ってください）",
+        .Closed => "接続が切れました",
+    }
+    // 相手の返した文に混ざっていても、画面とログには出さない。
+    if !password.is_empty() && text.contains(password) { return "接続できません" }
+    clean_text(std.bytes.of_str(text))
+}
+
+priv fn cell(row: Vec<Option<Vec<u8>>>, i: u64) -> str {
+    if i < row.len() && row[i] is .Some(b) { std.text.from_utf8_lossy(b) } else { "" }
+}
+
+priv fn number(s: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+pub fn db_row(row: Vec<Option<Vec<u8>>>) -> Option<DbRow> {
+    if number(cell(row, 0)) is .Some(pid) {
+        let query = clean_text(std.bytes.of_str(cell(row, 4)))
+        let out = DbRow {
+            pid,
+            user: clean_text(std.bytes.of_str(cell(row, 1))),
+            app: clean_text(std.bytes.of_str(cell(row, 2))),
+            state: cell(row, 3),
+            hidden: query == "<insufficient privilege>",
+            query,
+            query_ms: number(cell(row, 5)) ?? 0,
+            xact_ms: number(cell(row, 6)),
+        }
+        // 並列クエリでは、同じ PID が何度も出る。
+        for p in cell(row, 7).split(",") {
+            if number(p) is .Some(n) && !out.blocked_by.contains(n) { out.blocked_by.push(n) }
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+/// 待ち関係の木の1行。
+@derive(Copy, Eq, Show)
+pub struct LockLine {
+    pub pid: u64,
+    pub depth: u64,
+    /// 自分は待たずに、ほかを待たせている。
+    pub root: bool,
+    /// 上ですでに出した。この下は開かない。
+    pub again: bool,
+}
+
+/// 待たせている側を上に、待っている側を下に並べる。
+pub fn lock_tree(rows: Vec<DbRow>) -> Vec<LockLine> {
+    let waiting: Vec<u64> = []
+    let roots: Vec<u64> = []
+    for r in rows { if !r.blocked_by.is_empty() { waiting.push(r.pid) } }
+    waiting.sort()
+    for r in rows { for p in r.blocked_by { if !waiting.contains(p) && !roots.contains(p) { roots.push(p) } } }
+    roots.sort()
+    let real = roots.len()
+    // 互いに待っているだけなら根元がない。残ったものから始める。
+    for p in waiting { roots.push(p) }
+    let out: Vec<LockLine> = []
+    let seen: Vec<u64> = []
+    for k in 0..roots.len() {
+        if seen.contains(roots[k]) { continue }
+        let todo: Vec<(u64, u64)> = [(roots[k], 0)]
+        while !todo.is_empty() {
+            let (pid, depth) = todo.pop() catch { std.NotFound { .. } => return out }
+            let again = seen.contains(pid)
+            out.push(LockLine { pid, depth, root: k < real && depth == 0, again })
+            if again { continue }
+            seen.push(pid)
+            let below: Vec<u64> = []
+            for r in rows { if r.blocked_by.contains(pid) { below.push(r.pid) } }
+            below.sort()
+            for j in 0..below.len() { todo.push((below[below.len() - 1 - j], depth + 1)) }
+        }
+    }
+    out
+}
+
+/// 1回分を読む。`c` は使い続ける。
+priv fn read_rows(mut c: pg.Conn) -> Vec<DbRow> needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let out: Vec<DbRow> = []
+    for set in c.simple_query(ACTIVITY_SQL)? {
+        for row in set.rows { if db_row(row) is .Some(r) { out.push(r) } }
+    }
+    out
+}
+
+/// つながっている間、読み続ける。切れたら理由を返す。1回読むたびに `beat` へ知らせる。
+priv fn db_session(
+    cfg: pg.Config,
+    stop: std.sync.Channel<u8>,
+    beat: std.sync.Channel<u8>,
+    out: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, terminal.TermWakeSys } {
+    defer std.sync.Channel.close(beat)
+    try {
+        // 暗号化しないので、証明書は使わない。
+        let c = pg.connect_with_roots(cfg, tls.TrustStore.new())?
+        defer pg.Conn.close(move c)
+        while !stop.is_closed() {
+            let rows = read_rows(mut c)?
+            let _ = beat.send(1u8)
+            tell(out, waker, .Db(.Rows { rows: move rows, at_ns: std.sys.Clock.now() }))
+            let _ = stop.recv_timeout(POLL_NS)
+        }
+        ""
+    } catch { e => db_error_text(e, cfg.password) }
+}
+
+/// `db_session` を見張り、相手が固まったら打ち切る。
+priv fn poll_db(
+    cfg: pg.Config,
+    stop: std.sync.Channel<u8>,
+    out: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+    mut good: bool,
+) -> str needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, terminal.TermWakeSys } {
+    let beat = std.sync.Channel.new<u8>(0)
+    defer std.sync.Channel.release(move beat)
+    scope {
+        let job = fork { db_session(cfg, stop, beat, out, waker) }
+        let quiet: u64 = 0
+        // 終了を頼まれたら、返事を待つのは少しだけにする。
+        while quiet < (if stop.is_closed() { STOP_WAIT_NS } else { POLL_NS + DB_TIMEOUT_NS }) {
+            match beat.recv_timeout(WATCH_NS) {
+                .Ok(_) => { good = true; quiet = 0 }
+                .Err(.Closed) => return job.join_ok(),
+                .Err(_) => { quiet += WATCH_NS }
+            }
+        }
+        std.tasks.Task.cancel(move job)
+        "返事がありません"
+    }
+}
+
+/// `url` のDBを2秒ごとに読む。切れたら、間隔を延ばしながらつなぎ直す。
+pub fn watch_db(
+    url: str,
+    stop: std.sync.Channel<u8>,
+    out: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+) needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, terminal.TermWakeSys } {
+    let cfg = db_config(url) catch { ConfigError { msg } => { tell(out, waker, .Db(.Refused(msg))); return } }
+    let wait = POLL_NS
+    while !stop.is_closed() {
+        let good = false
+        let why = poll_db(cfg, stop, out, waker, mut good)
+        if stop.is_closed() { return }
+        if good { wait = POLL_NS }
+        tell(out, waker, .Db(.Down { why, retry_at: std.sys.Clock.now() + wait }))
+        let _ = stop.recv_timeout(wait)
+        wait = std.num.min<u64>(wait * 2, RETRY_MAX_NS)
+    }
+}

@@ -1,0 +1,91 @@
+/// DB の接続先の検証、待ち関係の木、表示を確かめる。
+namespace devdeck
+
+priv fn refused(url: str) -> str { try { let _ = db_config(url)?; "" } catch { ConfigError { msg } => msg } }
+
+test "connects only to this machine and never shows the password" {
+    let c = db_config("postgres://me:p%40ss@localhost:6543/shop")?
+    assert c.host == "127.0.0.1" && c.port == 6543 && c.password == "p@ss" && c.sslmode == pg.SslMode.Disable
+    assert db_label(c) == "me@127.0.0.1:6543/shop"
+    for url in ["postgres://me:hunter2@db.example.com/x?sslmode=disable", "postgres://me:hunter2@localhost/x?sslmode=require",
+        "postgres://me:hunter2@[::1]/x", "mysql://me:hunter2@localhost/x", "postgres://me:hun%zzter2@localhost/x"] {
+        let why = refused(url)
+        assert !why.is_empty() && !why.contains("hunter2")
+    }
+    assert db_error_text(.Server(pg.ServerError { message: "bad hunter2" }), "hunter2") == "接続できません"
+    assert db_error_text(.Server(pg.ServerError { message: "nope", code: "3D000" }), "hunter2") == "nope (3D000)"
+}
+
+test "refuses a url written in the settings file" {
+    let one = "[[process]]\nname = \"a\"\ncommand = \"b\"\n[db]\n"
+    assert parse_config("${one}url_env = \"DATABASE_URL\"\n", "/x")?.db_env is .Some(n) && n == "DATABASE_URL"
+    for tail in ["", "url = \"postgres://a@localhost/x\"", "url_env = \"postgres://a@localhost/x\""] {
+        let bad = try { let _ = parse_config("$one$tail\n", "/x")?; false } catch { ConfigError { .. } => true }
+        assert bad
+    }
+}
+
+priv fn waiting(pid: u64, on: Vec<u64>) -> DbRow { DbRow { pid, state: "active", query: "q$pid", query_ms: pid, blocked_by: on.clone() } }
+
+priv fn shape(rows: Vec<DbRow>) -> str {
+    let out = ""
+    for l in lock_tree(rows) { out.push("${l.depth}:${l.pid}${if l.root { "*" } else { "" }}${if l.again { "^" } else { "" }} ") }
+    out
+}
+
+test "puts the cause of a lock at the root" {
+    let free: Vec<u64> = []
+    assert shape([waiting(1, free)].to_vec()) == ""
+    // 4 は 2 と 3 の両方を待つ。1 が根元。
+    assert shape([waiting(1, free), waiting(2, [1]), waiting(3, [1]), waiting(4, [2, 3])].to_vec()) == "0:1* 1:2 2:4 1:3 2:4^ "
+    // 一覧にない相手も根元として出す。
+    assert shape([waiting(5, [9])].to_vec()) == "0:9* 1:5 "
+}
+
+test "a cycle of waits still ends" {
+    assert shape([waiting(1, [2]), waiting(2, [1])].to_vec()) == "0:1 1:2 2:1^ "
+    // 循環の外に根元がある場合。
+    let free: Vec<u64> = []
+    assert shape([waiting(1, [2]), waiting(2, [1, 7]), waiting(7, free)].to_vec()) == "0:7* 1:2 2:1 3:2^ "
+}
+
+priv fn field(s: str) -> Option<Vec<u8>> { .Some(std.bytes.of_str(s)) }
+
+test "reads a row from the server" {
+    let row = db_row([field("12"), field("me"), field("a\x1b[31mpp"), field("active"), field("select\n1"), field("1500"), .None, field("7,7,8")].to_vec())
+    assert row is .Some(r) && r.pid == 12 && !r.app.contains("\x1b") && r.query_ms == 1500 && r.xact_ms is .None && r.blocked_by == [7u64, 8].to_vec()
+    assert db_row([field("x")].to_vec()) is .None
+}
+
+test "shows the cause, the running queries and a lost connection" {
+    let a = App.new("devdeck.toml", [ProcSpec { name: "api", command: "x", cwd: "/" }].to_vec())
+    a.db = DbView { env: "DATABASE_URL", label: "me@127.0.0.1:5432/shop" }
+    let cmds = std.sync.Channel.new<Cmd>(0)
+    defer std.sync.Channel.release(move cmds)
+    let rows: Vec<DbRow> = [
+        DbRow { pid: 10, user: "me", app: "api", state: "idle in transaction", query: "update t set x = 1", query_ms: 90_000, xact_ms: .Some(91_000) },
+        DbRow { pid: 11, user: "me", app: "job", state: "active", query: "update t\n  set x = 2", query_ms: 2_500, blocked_by: [10] },
+        DbRow { pid: 12, user: "me", app: "long", state: "active", query: "select slow()", query_ms: 65_000 },
+        DbRow { pid: 13, user: "me", state: "idle", query: "select old()" },
+    ]
+    let _ = a.apply(.Db(.Rows { rows: move rows, at_ns: 1 }))
+    let t = tui.TestApp.new<Msg>(130, 24)
+    t.draw { mut v => a.draw(mut v) }
+    assert t.row(0).contains("4 DB ✕1")
+    let _ = a.on_event(tap('4'), b"", cmds)
+    t.draw { mut v => a.draw(mut v) }
+    assert t.row(2).contains("ロック待ち 1件") && t.row(3).contains("● 原因 10") && t.row(4).contains("└ 11")
+    // 長い順。待機中の接続は出さない。
+    assert t.row(6).contains("12") && t.row(6).contains("1m5s") && t.row(7).contains("11") && !t.contains("select old()")
+    // 最初は原因の接続を選んでいて、最後のクエリが見える。
+    assert t.contains("最後のクエリ") && t.contains("トランザクションの経過 1m31s")
+    let _ = a.on_event(tap('j'), b"", cmds)
+    t.draw { mut v => a.draw(mut v) }
+    assert t.contains("待っている相手 PID 10")
+    let _ = a.apply(.Db(.Down { why: "接続が切れました", retry_at: 5 }))
+    t.draw { mut v => a.draw(mut v) }
+    assert t.contains("更新停止") && t.contains("● 原因 10")
+    let _ = a.apply(.Db(.Rows { rows: [], at_ns: 9 }))
+    t.draw { mut v => a.draw(mut v) }
+    assert t.contains("ロック待ちはありません") && t.contains("実行中のクエリはありません") && !t.contains("更新停止")
+}

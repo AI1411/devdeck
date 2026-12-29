@@ -18,6 +18,7 @@ pub struct App {
     /// `[test]` がなければ、フォルダは空の文字列。
     pub tests: TestsView,
     pub hooks: HooksView,
+    pub db: DbView,
     pub source: str,
     pub procs: Vec<ProcView>,
     pub selected: u64 = 0,
@@ -46,7 +47,7 @@ pub fn App.new(source: str, specs: Vec<ProcSpec>) -> App {
     for s in specs { procs.push(ProcView.new(s.name, s.command)) }
     App {
         source: source.clone(), procs: move procs, sent_size: (0, 0), defs: act_defs(),
-        search: tui.TextInputState.single_line(), palette: Palette.new([]), tests: TestsView.new(""), hooks: HooksView.new(.None),
+        search: tui.TextInputState.single_line(), palette: Palette.new([]), tests: TestsView.new(""), hooks: HooksView.new(.None), db: DbView { env: "" },
     }
 }
 
@@ -147,6 +148,8 @@ pub fn App.apply(mut a: App, move msg: Msg) -> tui.Action {
         .PickTest(i) => a.tests.pick(i),
         .Hook(m) => { let seen = a.tab == Tab.Hooks; a.hooks.apply(move m, seen) }
         .PickHook(id) => a.hooks.pick(id),
+        .Db(m) => a.db.apply(move m),
+        .PickDb { pid, in_locks } => a.db.pick(pid, in_locks),
     }
     .Redraw
 }
@@ -157,6 +160,7 @@ pub fn App.has(a: App, tab: Tab) -> bool {
         .Procs => true,
         .Tests => !a.tests.dir.is_empty(),
         .Hooks => a.hooks.port != 0,
+        .Db => !a.db.env.is_empty(),
     }
 }
 
@@ -166,6 +170,7 @@ pub fn App.scroll(mut a: App, delta: i64) {
         .Procs => a.procs[a.selected].scroll(delta, a.log_rows),
         .Tests => a.tests.scroll(delta, a.log_rows),
         .Hooks => a.hooks.scroll(delta, a.log_rows),
+        .Db => a.db.scroll(delta, a.log_rows),
     }
 }
 
@@ -176,6 +181,7 @@ priv fn App.step(mut a: App, down: bool) {
         .Procs => { a.selected = if down { (a.selected + 1) % n } else { (a.selected + n - 1) % n } }
         .Tests => a.tests.move_by(down),
         .Hooks => a.hooks.move_by(down),
+        .Db => a.db.move_by(down),
     }
 }
 
@@ -525,6 +531,13 @@ priv fn draw_bottom(mut a: App, mut v: tui.View<Msg>) {
         }
     } else if !a.flash.is_empty() {
         v.text(" ${a.flash}", foreground: th.accent.foreground, height: .fixed(1), width: .Fill)
+    } else if a.tab == Tab.Db {
+        tui.kit.key_hints(mut v, "hints", [
+            tui.kit.KeyHint { key: "j/k", label: "選ぶ" },
+            tui.kit.KeyHint { key: "PgUp/PgDn", label: "送る" },
+            tui.kit.KeyHint { key: "?", label: "キー操作" },
+            tui.kit.KeyHint { key: "q", label: "終了" },
+        ])
     } else if a.tab == Tab.Hooks {
         tui.kit.key_hints(mut v, "hints", [
             tui.kit.KeyHint { key: "r", label: "再送" },
@@ -566,6 +579,7 @@ priv fn badge(a: App, tab: Tab) -> str {
         }
         .Tests => a.tests.badge(),
         .Hooks => a.hooks.badge(),
+        .Db => a.db.badge(),
     }
 }
 
@@ -610,6 +624,7 @@ pub fn App.draw(mut a: App, mut v: tui.View<Msg>) {
             },
             .Tests => a.tests.draw(mut v),
             .Hooks => a.hooks.draw(mut v),
+            .Db => a.db.draw(mut v),
         }
         draw_bottom(mut a, mut v)
     }

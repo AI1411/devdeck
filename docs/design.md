@@ -2,7 +2,7 @@
 
 [要件定義](requirements.md) · [タスク一覧](../README.md#tasks)
 
-[Blood](https://github.com/anomalyco/blood) 0.0.26 で実装する。P3 まで実装済みで、macOS と Ubuntu の自動テストを通している。P4 はパッケージの文書を読んで決めた設計で、試作はしていない。
+[Blood](https://github.com/anomalyco/blood) 0.0.26 で実装する。P4 まで実装済みで、macOS と Ubuntu の自動テストを通している。
 
 ## 全体の構成
 
@@ -35,6 +35,8 @@
 | `hookhttp.blood` | Webhook の要求の読み取り、保存の形、再送する要求の組み立て |
 | `hooks.blood` | Webhook の受信、保存、再送 |
 | `hookview.blood` | Webhook のタブの描画と操作 |
+| `dbstat.blood` | PostgreSQL の読み取り、待ち関係の木、再接続 |
+| `dbview.blood` | DB のタブの描画と操作 |
 | `app.blood` | 画面の状態、タブ、描画、キー操作 |
 | `main.blood` | 引数の解釈と全体の組み立て |
 
@@ -296,7 +298,7 @@ Host、Content-Length、Connection、Transfer-Encoding は送信時に作り直�
 
 **PostgreSQLの実行中クエリを見る**　先行要件　R15
 
-`pkg/pg` で `pg_stat_activity` を読む。接続先は `url_env` で環境変数の名前を指定し、設定ファイルにURLを直接書かせない。Blood のTLSは未監査なので、この端末のDBへ `sslmode=disable` でつなぐ場合だけに限る。認証は SCRAM に対応し、MD5 は使えない。実行時間の上限を2秒にし、読み取り専用で使う。権限が足りず本文が見えないクエリは、その旨を表示する。DBクライアントの dbpilot とは違い、任意のSQLは実行しない。
+`pkg/pg` で `pg_stat_activity` を読む。接続先は `url_env` で環境変数の名前を指定し、設定ファイルにURLを直接書かせない。Blood のTLSは未監査なので、この端末のDBへ `sslmode=disable` でつなぐ場合だけに限る。認証は SCRAM に対応し、MD5 は使えない。実行時間の上限を2秒にし、読み取り専用で使う。`pg_blocking_pids()` はロックの管理表を止めて調べるため、待っている接続にだけ使う。相手が固まったときは、別のタスクから6秒で打ち切る。権限が足りず本文が見えないクエリは、その旨を表示する。DBクライアントの dbpilot とは違い、任意のSQLは実行しない。
 
 [受け入れテストの条件](requirements.md#r22)
 
