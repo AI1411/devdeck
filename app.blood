@@ -657,7 +657,8 @@ priv fn badge(a: App, tab: Tab) -> str {
             if bad > 0 { "✕$bad" } else { "" }
         }
         .Tests => a.tests.badge(),
-        .Hooks => a.hooks.badge(),
+        // 巻き戻した画面では、まだ見ていない件数は意味を持たない。
+        .Hooks => if a.frozen && a.hooks.trouble.is_empty() { "" } else { a.hooks.badge() },
         .Db => a.db.badge(),
         .Tally => a.tally.badge(),
     }
