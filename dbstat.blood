@@ -168,10 +168,10 @@ priv fn read_rows(mut c: pg.Conn) -> Vec<DbRow> needs { std.sys.Net, std.sys.Pol
     out
 }
 
-/// つながっている間、読み続ける。切れたら理由を返す。1回読むたびに `beat` へ知らせる。
+/// つながっている間、読み続ける。切れたら理由を返す。`ctl` に何か届くか閉じたら、接続を閉じて空の文字列を返す。1回読むたびに `beat` へ知らせる。
 priv fn db_session(
     cfg: pg.Config,
-    stop: std.sync.Channel<u8>,
+    ctl: std.sync.Channel<u8>,
     beat: std.sync.Channel<u8>,
     out: std.sync.Channel<Msg>,
     waker: terminal.Waker,
@@ -181,11 +181,11 @@ priv fn db_session(
         // 暗号化しないので、証明書は使わない。
         let c = pg.connect_with_roots(cfg, tls.TrustStore.new())?
         defer pg.Conn.close(move c)
-        while !stop.is_closed() {
+        while !ctl.is_closed() {
             let rows = read_rows(mut c)?
             let _ = beat.send(1u8)
             tell(out, waker, .Db(.Rows { rows: move rows, at_ns: std.sys.Clock.now() }))
-            let _ = stop.recv_timeout(POLL_NS)
+            if ctl.recv_timeout(POLL_NS) is .Ok(_) { return "" }
         }
         ""
     } catch { e => db_error_text(e, cfg.password) }
@@ -194,7 +194,7 @@ priv fn db_session(
 /// `db_session` を見張り、相手が固まったら打ち切る。
 priv fn poll_db(
     cfg: pg.Config,
-    stop: std.sync.Channel<u8>,
+    ctl: std.sync.Channel<u8>,
     out: std.sync.Channel<Msg>,
     waker: terminal.Waker,
     mut good: bool,
@@ -202,10 +202,10 @@ priv fn poll_db(
     let beat = std.sync.Channel.new<u8>(0)
     defer std.sync.Channel.release(move beat)
     scope {
-        let job = fork { db_session(cfg, stop, beat, out, waker) }
+        let job = fork { db_session(cfg, ctl, beat, out, waker) }
         let quiet: u64 = 0
         // 終了を頼まれたら、返事を待つのは少しだけにする。
-        while quiet < (if stop.is_closed() { STOP_WAIT_NS } else { POLL_NS + DB_TIMEOUT_NS }) {
+        while quiet < (if ctl.is_closed() { STOP_WAIT_NS } else { POLL_NS + DB_TIMEOUT_NS }) {
             match beat.recv_timeout(WATCH_NS) {
                 .Ok(_) => { good = true; quiet = 0 }
                 .Err(.Closed) => return job.join_ok(),
@@ -218,21 +218,28 @@ priv fn poll_db(
 }
 
 /// `url` のDBを2秒ごとに読む。切れたら、間隔を延ばしながらつなぎ直す。
+///
+/// `ctl` に何か届くと、少しの間だけ接続を閉じる。閉じると、このタスクも終わる。
 pub fn watch_db(
     url: str,
-    stop: std.sync.Channel<u8>,
+    ctl: std.sync.Channel<u8>,
     out: std.sync.Channel<Msg>,
     waker: terminal.Waker,
 ) needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, terminal.TermWakeSys } {
     let cfg = db_config(url) catch { ConfigError { msg } => { tell(out, waker, .Db(.Refused(msg))); return } }
     let wait = POLL_NS
-    while !stop.is_closed() {
+    while !ctl.is_closed() {
         let good = false
-        let why = poll_db(cfg, stop, out, waker, mut good)
-        if stop.is_closed() { return }
+        let why = poll_db(cfg, ctl, out, waker, mut good)
+        if ctl.is_closed() { return }
         if good { wait = POLL_NS }
+        if why.is_empty() {
+            // 切っている間に届いた分も、これで済んだことにする。
+            let _ = ctl.recv_timeout(POLL_NS)
+            continue
+        }
         tell(out, waker, .Db(.Down { why, retry_at: std.sys.Clock.now() + wait }))
-        let _ = stop.recv_timeout(wait)
+        let _ = ctl.recv_timeout(wait)
         wait = std.num.min<u64>(wait * 2, RETRY_MAX_NS)
     }
 }
