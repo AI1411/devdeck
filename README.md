@@ -27,46 +27,46 @@ P0 は初版、P1 は毎日使うための機能です。P2 以降は P1 を使�
 
 | 要件 | タスク | 先行要件 |
 | --- | --- | --- |
-| [R01](docs/requirements.md#r01) | 設定ファイルを読み、誤りの場所を示す | なし |
-| [R02](docs/requirements.md#r02) | プロセスを起動し、出力をすべて受け取る | R01 |
-| [R03](docs/requirements.md#r03) | 停止と再起動で子孫プロセスを残さない | R02 |
-| [R04](docs/requirements.md#r04) | ログを色付きの行として保持する | R02 |
-| [R05](docs/requirements.md#r05) | 一覧とログを1画面で切り替える | R03、R04 |
-| [R06](docs/requirements.md#r06) | 一括操作と安全な終了 | R05 |
-| [R07](docs/requirements.md#r07) | macOSで確かめ、Homebrewで配布する | R06 |
+| [R01](docs/requirements.md#r01) | [#1 設定ファイルを読み、誤りの場所を示す](https://github.com/AI1411/devdeck/issues/1) | なし |
+| [R02](docs/requirements.md#r02) | [#2 プロセスを起動し、出力をすべて受け取る](https://github.com/AI1411/devdeck/issues/2) | R01 |
+| [R03](docs/requirements.md#r03) | [#3 停止と再起動で子孫プロセスを残さない](https://github.com/AI1411/devdeck/issues/3) | R02 |
+| [R04](docs/requirements.md#r04) | [#4 ログを色付きの行として保持する](https://github.com/AI1411/devdeck/issues/4) | R02 |
+| [R05](docs/requirements.md#r05) | [#5 一覧とログを1画面で切り替える](https://github.com/AI1411/devdeck/issues/5) | R03、R04 |
+| [R06](docs/requirements.md#r06) | [#6 一括操作と安全な終了](https://github.com/AI1411/devdeck/issues/6) | R05 |
+| [R07](docs/requirements.md#r07) | [#7 macOSで確かめ、Homebrewで配布する](https://github.com/AI1411/devdeck/issues/7) | R06 |
 
 ### P1　第2段階 毎日使うための機能
 
 | 要件 | タスク | 先行要件 |
 | --- | --- | --- |
-| [R08](docs/requirements.md#r08) | 依存関係の順に起動し、準備完了を待つ | R03 |
-| [R09](docs/requirements.md#r09) | 異常終了したら自動で再起動する | R03 |
-| [R10](docs/requirements.md#r10) | ファイルの変更で再起動する | R03 |
-| [R11](docs/requirements.md#r11) | ログを検索し、一致した行に絞り込む | R05 |
-| [R12](docs/requirements.md#r12) | ログをファイルに保存する | R04 |
-| [R13](docs/requirements.md#r13) | CPU、メモリ、ポートを表示する | R05 |
-| [R14](docs/requirements.md#r14) | コマンドパレットから操作する | R05 |
+| [R08](docs/requirements.md#r08) | [#8 依存関係の順に起動し、準備完了を待つ](https://github.com/AI1411/devdeck/issues/8) | R03 |
+| [R09](docs/requirements.md#r09) | [#9 異常終了したら自動で再起動する](https://github.com/AI1411/devdeck/issues/9) | R03 |
+| [R10](docs/requirements.md#r10) | [#10 ファイルの変更で再起動する](https://github.com/AI1411/devdeck/issues/10) | R03 |
+| [R11](docs/requirements.md#r11) | [#11 ログを検索し、一致した行に絞り込む](https://github.com/AI1411/devdeck/issues/11) | R05 |
+| [R12](docs/requirements.md#r12) | [#12 ログをファイルに保存する](https://github.com/AI1411/devdeck/issues/12) | R04 |
+| [R13](docs/requirements.md#r13) | [#13 CPU、メモリ、ポートを表示する](https://github.com/AI1411/devdeck/issues/13) | R05 |
+| [R14](docs/requirements.md#r14) | [#14 コマンドパレットから操作する](https://github.com/AI1411/devdeck/issues/14) | R05 |
 
 ### P2　第3段階 テスト
 
 | 要件 | タスク | 先行要件 |
 | --- | --- | --- |
-| [R15](docs/requirements.md#r15) | 画面をタブで分ける | R05 |
-| [R16](docs/requirements.md#r16) | 保存のたびにGoのテストを実行する | R10、R15 |
-| [R17](docs/requirements.md#r17) | テスト結果をツリーで見る | R16 |
-| [R18](docs/requirements.md#r18) | 失敗したテストだけを再実行する | R17 |
+| [R15](docs/requirements.md#r15) | [#15 画面をタブで分ける](https://github.com/AI1411/devdeck/issues/15) | R05 |
+| [R16](docs/requirements.md#r16) | [#16 保存のたびにGoのテストを実行する](https://github.com/AI1411/devdeck/issues/16) | R10、R15 |
+| [R17](docs/requirements.md#r17) | [#17 テスト結果をツリーで見る](https://github.com/AI1411/devdeck/issues/17) | R16 |
+| [R18](docs/requirements.md#r18) | [#18 失敗したテストだけを再実行する](https://github.com/AI1411/devdeck/issues/18) | R17 |
 
 ### P3　第4段階 Webhook
 
 | 要件 | タスク | 先行要件 |
 | --- | --- | --- |
-| [R19](docs/requirements.md#r19) | Webhookを受信して保存する | R15 |
-| [R20](docs/requirements.md#r20) | 受信した内容を確かめる | R19 |
-| [R21](docs/requirements.md#r21) | 受信した内容をアプリへ再送する | R20 |
+| [R19](docs/requirements.md#r19) | [#19 Webhookを受信して保存する](https://github.com/AI1411/devdeck/issues/19) | R15 |
+| [R20](docs/requirements.md#r20) | [#20 受信した内容を確かめる](https://github.com/AI1411/devdeck/issues/20) | R19 |
+| [R21](docs/requirements.md#r21) | [#21 受信した内容をアプリへ再送する](https://github.com/AI1411/devdeck/issues/21) | R20 |
 
 ### P4　第5段階 DB監視
 
 | 要件 | タスク | 先行要件 |
 | --- | --- | --- |
-| [R22](docs/requirements.md#r22) | PostgreSQLの実行中クエリを見る | R15 |
-| [R23](docs/requirements.md#r23) | ロック待ちの原因になっている接続を示す | R22 |
+| [R22](docs/requirements.md#r22) | [#22 PostgreSQLの実行中クエリを見る](https://github.com/AI1411/devdeck/issues/22) | R15 |
+| [R23](docs/requirements.md#r23) | [#23 ロック待ちの原因になっている接続を示す](https://github.com/AI1411/devdeck/issues/23) | R22 |
