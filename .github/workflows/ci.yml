@@ -1,0 +1,60 @@
+name: ci
+
+on:
+  pull_request:
+    paths-ignore: ["**.md"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            asset: linux-x86_64
+            sha256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+          - os: macos-15
+            asset: macos-arm64
+            sha256: d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Blood を入れる
+        run: |
+          curl -fsSL -o blood.tar.gz "https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-${{ matrix.asset }}.tar.gz"
+          echo "${{ matrix.sha256 }}  blood.tar.gz" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar -xzf blood.tar.gz -C "$RUNNER_TEMP/blood"
+          rm blood.tar.gz
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - name: tmux を入れる
+        run: command -v tmux || brew install tmux
+      - run: blood check
+      - run: blood lint
+      - run: blood test
+      - run: blood build -o ./devdeck
+      - name: 端末で動かす
+        run: scripts/smoke.sh ./devdeck
+      - name: Homebrew で入れる
+        if: runner.os == 'macOS'
+        run: |
+          brew tap-new --no-git devdeck/ci
+          tap=$(brew --repository devdeck/ci)
+          sed -e "s|https://github.com/AI1411/devdeck.git|file://$GITHUB_WORKSPACE|" \
+              -e "s|revision: \"[0-9a-f]*\"|using: :git, revision: \"$(git rev-parse HEAD)\"|" \
+              packaging/devdeck.rb > "$tap/Formula/devdeck.rb"
+          brew install --build-from-source devdeck/ci/devdeck
+          brew test devdeck/ci/devdeck
+          scripts/smoke.sh "$(brew --prefix)/bin/devdeck"
