@@ -83,10 +83,15 @@ pub enum Msg {
     Table(Option<Vec<PsRow>>),
     /// `lsof` の結果。取れなければ `.None`。
     Ports(Option<Vec<PortRow>>),
+    Test(TestMsg),
     /// すべてのプロセスが終わり、このタスクも終わる。
     AllStopped,
     /// 一覧の行がクリックされた。
     Select(u64),
+    /// タブがクリックされた。
+    Go(Tab),
+    /// テストの行がクリックされた。
+    PickTest(u64),
 }
 
 priv struct Slot {

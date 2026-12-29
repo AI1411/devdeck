@@ -103,24 +103,36 @@ pub fn ProcView.pos(p: ProcView) -> Pos { if p.filter { p.hit_at } else { p.all_
 
 pub fn ProcView.set_pos(mut p: ProcView, at: Pos) { if p.filter { p.hit_at = at } else { p.all_at = at } }
 
-/// 末尾まで送ったときの先頭の位置。
-priv fn bottom(p: ProcView, rows: u64) -> u64 { std.num.max<u64>(p.first(), p.end().saturating_sub(rows)) }
-
-/// `rows` 行の表示の先頭。
-pub fn ProcView.top(p: ProcView, rows: u64) -> u64 {
-    let at = p.pos()
-    let low = bottom(p, rows)
-    if at.follow { return low }
-    std.num.clamp<u64>(at.top, p.first(), low)
+/// `first..end` の並びを `rows` 行ずつ見せるときの、表示の先頭。
+pub fn pos_top(at: Pos, first: u64, end: u64, rows: u64) -> u64 {
+    let low = std.num.max<u64>(first, end.saturating_sub(rows))
+    if at.follow { low } else { std.num.clamp<u64>(at.top, first, low) }
 }
 
 /// `delta` 行動かす。末尾に着いたら追従に戻る。
+pub fn scroll_pos(at: Pos, delta: i64, first: u64, end: u64, rows: u64) -> Pos {
+    let now = pos_top(at, first, end, rows)
+    let low = std.num.max<u64>(first, end.saturating_sub(rows))
+    let to = if delta < 0 { now.saturating_sub(delta.unsigned_abs()) } else { now + delta.to_u64() }
+    to = std.num.clamp<u64>(to, first, low)
+    Pos { top: to, follow: to >= low && delta >= 0 }
+}
+
+/// 1行を描く。
+pub fn draw_segs(mut v: tui.View<Msg>, segs: Vec<Seg>) {
+    let th = v.theme()
+    v.rich(width: .Fill, height: .fixed(1), foreground: th.text.foreground) { v =>
+        if segs.is_empty() { v.span(" ") }
+        for s in segs { v.span(s.text, s.style) }
+    }
+}
+
+/// `rows` 行の表示の先頭。
+pub fn ProcView.top(p: ProcView, rows: u64) -> u64 { pos_top(p.pos(), p.first(), p.end(), rows) }
+
+/// `delta` 行動かす。末尾に着いたら追従に戻る。
 pub fn ProcView.scroll(mut p: ProcView, delta: i64, rows: u64) {
-    let at = p.top(rows)
-    let low = bottom(p, rows)
-    let to = if delta < 0 { at.saturating_sub(delta.unsigned_abs()) } else { at + delta.to_u64() }
-    to = std.num.clamp<u64>(to, p.first(), low)
-    p.set_pos(Pos { top: to, follow: to >= low && delta >= 0 })
+    p.set_pos(scroll_pos(p.pos(), delta, p.first(), p.end(), rows))
 }
 
 /// 表示中の並びの `k` 番目が見えるように動かす。見えていれば動かさない。

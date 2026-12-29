@@ -75,12 +75,18 @@ priv fn save_log(p: ProcView, nth: u64, dir: str) -> str needs { std.sys.Clock, 
     path
 }
 
-priv fn save_if_asked(mut a: App, base_dir: str) needs { std.sys.Clock, std.sys.Fs } {
-    if a.save is .Some(i) {
-        a.save = .None
-        let dir = std.path.join(base_dir, ".devdeck/logs")
-        a.flash = try { "保存しました: ${save_log(a.procs[i], i, dir)?}" } catch {
-            std.sys.IoError { kind, .. } => "$dir に保存できません: ${io_text(kind)}",
+/// 画面が頼んだ仕事を行う。
+priv fn do_asks(mut a: App, base_dir: str, tests: std.sync.Channel<TestCmd>) needs { std.sys.Clock, std.sys.Fs } {
+    let asks = std.mem.take(mut a.asks)
+    for ask in asks {
+        match ask {
+            .SaveLog(i) => {
+                let dir = std.path.join(base_dir, ".devdeck/logs")
+                a.flash = try { "保存しました: ${save_log(a.procs[i], i, dir)?}" } catch {
+                    std.sys.IoError { kind, .. } => "$dir に保存できません: ${io_text(kind)}",
+                }
+            }
+            .Test(cmd) => { let _ = tests.send(cmd.clone()) }
         }
     }
 }
@@ -93,6 +99,13 @@ priv fn run_deck(file: str, cfg: Config) -> u8 needs {
     let config = tui.RunConfig { title: "devdeck", tick_ms: 1000 }
     let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
     let app = App.new(file, cfg.procs)
+    // go test には、記号リンクをたどった後の場所を渡す。監視の通知と比べるため。
+    let go_dir = if cfg.test_dir is .Some(d) {
+        try { std.sys.Fs.resolve(d)? } catch { std.sys.IoError { .. } => d.clone() }
+    } else {
+        ""
+    }
+    app.tests = TestsView.new(go_dir)
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
     let ui_waker = wake.waker()
@@ -106,6 +119,8 @@ priv fn run_deck(file: str, cfg: Config) -> u8 needs {
     defer std.sync.Channel.release(move cmds)
     let probes = std.sync.Channel.new<Probe>(0)
     defer std.sync.Channel.release(move probes)
+    let tests = std.sync.Channel.new<TestCmd>(0)
+    defer std.sync.Channel.release(move tests)
     // 何も送らない。閉じることが、ほかのタスクへの終わりの合図になる。
     let stop = std.sync.Channel.new<u8>(0)
     defer std.sync.Channel.release(move stop)
@@ -122,6 +137,11 @@ priv fn run_deck(file: str, cfg: Config) -> u8 needs {
         for _ in 0u64..3 { probers.push(fork { probe_worker(probes, cmds, kick) }) }
         let watcher = fork { watch_files(specs, stop, cmds, kick, inbox, ui_waker) }
         let meter = fork { watch_stats(stop, inbox, ui_waker) }
+        let extra: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        if !go_dir.is_empty() {
+            extra.push(fork { test_worker(go_dir, tests, inbox, ui_waker) })
+            extra.push(fork { watch_go(go_dir, stop, tests, inbox, ui_waker) })
+        }
         let status = tui.run(
             mut rt, mut app, config, wake, inbox,
             { mut a, mut v =>
@@ -136,7 +156,7 @@ priv fn run_deck(file: str, cfg: Config) -> u8 needs {
             { mut a, move msg => a.apply(move msg) },
             { mut a, ev, raw =>
                 let act = a.on_event(ev, raw, cmds)
-                save_if_asked(mut a, cfg.base_dir)
+                do_asks(mut a, cfg.base_dir, tests)
                 kick.wake()
                 act
             },
@@ -145,12 +165,14 @@ priv fn run_deck(file: str, cfg: Config) -> u8 needs {
         std.sync.Channel.close(inbox)
         std.sync.Channel.close(cmds)
         std.sync.Channel.close(probes)
+        std.sync.Channel.close(tests)
         std.sync.Channel.close(stop)
         kick.wake()
         worker.join_ok()
         for p in move probers { p.join_ok() }
         watcher.join_ok()
         meter.join_ok()
+        for t in move extra { t.join_ok() }
         if status == 0 { 0 } else { 1 }
     }
 }

@@ -2,7 +2,22 @@
 namespace devdeck
 
 @derive(Copy, Eq, Show)
+pub enum Tab { Procs, Tests }
+
+pub const TABS: [Tab; 2] = [Tab.Procs, Tab.Tests]
+
+pub fn Tab.title(t: Tab) -> str {
+    match t { .Procs => "プロセス", .Tests => "テスト" }
+}
+
+@derive(Copy, Eq, Show)
 pub enum Act {
+    Go(Tab),
+    TestAll,
+    TestFailed,
+    Open,
+    Close,
+    OpenClose,
     Down,
     Up,
     Toggle,
@@ -37,45 +52,62 @@ pub struct ActDef {
     pub keys: str,
     pub title: str,
     pub chords: Vec<Chord>,
+    /// 使えるタブ。`.None` ならどこでも。
+    pub tab: Option<Tab>,
 }
 
 priv fn k(code: u32) -> Chord { Chord { code } }
 priv fn ctrl(code: u32) -> Chord { Chord { code, mods: terminal.MOD_CTRL } }
 
 priv fn def(act: Act, keys: str, title: str, chords: [Chord]) -> ActDef {
-    ActDef { act, keys: keys.clone(), title: title.clone(), chords: chords.to_vec() }
+    ActDef { act, keys: keys.clone(), title: title.clone(), chords: chords.to_vec(), tab: .None }
+}
+
+/// 1つのタブだけで使う操作。
+priv fn def_in(tab: Tab, act: Act, keys: str, title: str, chords: [Chord]) -> ActDef {
+    let d = def(act, keys, title, chords)
+    d.tab = .Some(tab)
+    d
 }
 
 pub fn act_defs() -> Vec<ActDef> {
     [
-        def(.Down, "j ↓", "次のプロセス", [k('j'), k(terminal.KEY_DOWN)]),
-        def(.Up, "k ↑", "前のプロセス", [k('k'), k(terminal.KEY_UP)]),
-        def(.Toggle, "s", "起動 / 停止", [k('s')]),
-        def(.Restart, "r", "再起動", [k('r')]),
-        def(.StartAll, "S", "すべて起動", [k('S')]),
-        def(.StopAll, "X", "すべて停止", [k('X')]),
-        def(.RestartAll, "R", "すべて再起動", [k('R')]),
-        def(.Search, "/", "ログを検索", [k('/')]),
-        def(.NextHit, "n", "次の一致", [k('n')]),
-        def(.PrevHit, "N", "前の一致", [k('N')]),
-        def(.Filter, "f", "一致した行だけ表示/解除", [k('f')]),
-        def(.Unsearch, "Esc", "検索をやめる", [k(terminal.KEY_ESCAPE)]),
-        def(.Save, "w", "ログをファイルに保存", [k('w')]),
-        def(.Clear, "c", "ログを消す", [k('c')]),
-        def(.PageUp, "PgUp ^u", "ログを前へ送る", [k(terminal.KEY_PAGE_UP), ctrl('u')]),
-        def(.PageDown, "PgDn ^d", "ログを後へ送る", [k(terminal.KEY_PAGE_DOWN), ctrl('d')]),
-        def(.Top, "g", "ログの先頭", [k('g'), k(terminal.KEY_HOME)]),
-        def(.Bottom, "G", "ログの最新", [k('G'), k(terminal.KEY_END)]),
-        def(.Left, "h ←", "ログを左へ送る", [k('h'), k(terminal.KEY_LEFT)]),
-        def(.Right, "l →", "ログを右へ送る", [k('l'), k(terminal.KEY_RIGHT)]),
+        def(.Down, "j ↓", "次の項目", [k('j'), k(terminal.KEY_DOWN)]),
+        def(.Up, "k ↑", "前の項目", [k('k'), k(terminal.KEY_UP)]),
+        def_in(.Procs, .Toggle, "s", "起動 / 停止", [k('s')]),
+        def_in(.Procs, .Restart, "r", "再起動", [k('r')]),
+        def_in(.Procs, .StartAll, "S", "すべて起動", [k('S')]),
+        def_in(.Procs, .StopAll, "X", "すべて停止", [k('X')]),
+        def_in(.Procs, .RestartAll, "R", "すべて再起動", [k('R')]),
+        def_in(.Procs, .Search, "/", "ログを検索", [k('/')]),
+        def_in(.Procs, .NextHit, "n", "次の一致", [k('n')]),
+        def_in(.Procs, .PrevHit, "N", "前の一致", [k('N')]),
+        def_in(.Procs, .Filter, "f", "一致した行だけ表示/解除", [k('f')]),
+        def_in(.Procs, .Unsearch, "Esc", "検索をやめる", [k(terminal.KEY_ESCAPE)]),
+        def_in(.Procs, .Save, "w", "ログをファイルに保存", [k('w')]),
+        def_in(.Procs, .Clear, "c", "ログを消す", [k('c')]),
+        def(.PageUp, "PgUp ^u", "前へ送る", [k(terminal.KEY_PAGE_UP), ctrl('u')]),
+        def(.PageDown, "PgDn ^d", "後へ送る", [k(terminal.KEY_PAGE_DOWN), ctrl('d')]),
+        def(.Top, "g", "先頭", [k('g'), k(terminal.KEY_HOME)]),
+        def(.Bottom, "G", "末尾", [k('G'), k(terminal.KEY_END)]),
+        def_in(.Procs, .Left, "h ←", "ログを左へ送る", [k('h'), k(terminal.KEY_LEFT)]),
+        def_in(.Procs, .Right, "l →", "ログを右へ送る", [k('l'), k(terminal.KEY_RIGHT)]),
+        def_in(.Tests, .TestAll, "a", "すべてのテストを実行", [k('a')]),
+        def_in(.Tests, .TestFailed, "r", "失敗したテストを再実行", [k('r')]),
+        def_in(.Tests, .Open, "l →", "開く", [k('l'), k(terminal.KEY_RIGHT)]),
+        def_in(.Tests, .Close, "h ←", "閉じる / 親へ", [k('h'), k(terminal.KEY_LEFT)]),
+        def_in(.Tests, .OpenClose, "Enter", "開閉", [k(terminal.KEY_ENTER), k(' ')]),
+        def(.Go(.Procs), "1", "プロセスのタブ", [k('1')]),
+        def(.Go(.Tests), "2", "テストのタブ", [k('2')]),
         def(.Palette, "^p", "コマンドパレット", [ctrl('p')]),
         def(.Help, "?", "キー操作の一覧", [k('?')]),
         def(.Quit, "q ^c", "すべて止めて終了（2回で強制）", [k('q'), ctrl('c')]),
     ]
 }
 
-pub fn act_for(defs: Vec<ActDef>, ev: terminal.Event) -> Option<Act> {
+pub fn act_for(defs: Vec<ActDef>, tab: Tab, ev: terminal.Event) -> Option<Act> {
     for d in defs {
+        if d.tab is .Some(t) && t != tab { continue }
         for c in d.chords { if tui.matches_chord(tui.chord(c.code, c.mods), ev) { return .Some(d.act) } }
     }
     .None

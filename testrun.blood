@@ -1,0 +1,210 @@
+/// `go test` を動かすタスク。
+namespace devdeck
+
+pub enum TestCmd {
+    /// すべてのパッケージ。
+    All,
+    /// 変わったファイル。属するパッケージだけを動かす。空の文字列は、何が変わったかわからないことを表す。
+    Files(Vec<str>),
+    /// 失敗したテスト。
+    Failed(Vec<TestTarget>),
+}
+
+pub enum TestMsg {
+    /// `targets` が空なら、パッケージ全体の実行。
+    Begin { label: str, targets: Vec<TestTarget> },
+    Events(Vec<GoEvent>),
+    Stderr(str),
+    /// `finished` が false なら、途中でやめた。
+    End { finished: bool, trouble: str },
+}
+
+/// これから動かすもの。
+pub struct Plan {
+    pub all: bool = false,
+    /// `./` で始まるパッケージのフォルダ。
+    pub dirs: Vec<str> = [],
+    pub targets: Vec<TestTarget> = [],
+}
+
+pub fn Plan.is_empty(p: Plan) -> bool { !p.all && p.dirs.is_empty() && p.targets.is_empty() }
+
+/// `file` のあるパッケージを `./x` の形で返す。`.go` 以外は対象外。
+pub fn package_dir(root: str, file: str) -> Option<str> {
+    if !file.ends_with(".go") { return .None }
+    let dir = std.path.parent(file) catch { std.NotFound { .. } => return .None }
+    // testdata はパッケージではない。それを読むテストは、その上のフォルダにある。
+    let cut = "$dir/".find("/testdata/") ?? dir.len()
+    if cut < dir.len() || dir.ends_with("/testdata") { dir = dir[0..cut].clone() }
+    if dir == root { return .Some(".") }
+    let prefix = if root.ends_with("/") { root.clone() } else { "$root/" }
+    if !dir.starts_with(prefix) { return .None }
+    .Some("./${dir[prefix.len()..dir.len()]}")
+}
+
+/// そのフォルダに `.go` が残っているか。
+priv fn has_go(root: str, dir: str) -> bool needs { std.sys.Fs } {
+    try {
+        for e in std.sys.Fs.list(std.path.join(root, dir))? { if e.name.ends_with(".go") { return true } }
+        false
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// `cmd` を予定に加える。
+pub fn Plan.add(mut p: Plan, root: str, cmd: TestCmd) needs { std.sys.Fs } {
+    match cmd {
+        .All => { p.all = true }
+        .Files(files) => {
+            for f in files {
+                if f.is_empty() || f.ends_with("/go.mod") || f.ends_with("/go.sum") { p.all = true; continue }
+                if package_dir(root, f) is .Some(d) && !p.dirs.contains(d) && has_go(root, d) { p.dirs.push(d.clone()) }
+            }
+        }
+        .Failed(targets) => { for t in targets { if !p.targets.contains(t) { p.targets.push(t.clone()) } } }
+    }
+    if p.all { p.dirs.clear(); p.targets.clear() }
+}
+
+/// 1回の `go test` の終わり方。
+priv enum RunEnd {
+    Done,
+    /// 新しい指示が来たのでやめた。
+    Changed(TestCmd),
+    Stop,
+}
+
+/// 完成した行を取り出し、書きかけの行を `buf` に残す。
+pub fn take_text_lines(mut buf: std.bytes.Bytes) -> Vec<str> {
+    let raw = buf.view_of()
+    let cut: u64 = 0
+    for i in 0..raw.len() { if raw[i] == '\n' { cut = i + 1 } }
+    if cut == 0 { return [] }
+    let lines = std.text.lines(std.text.from_utf8_lossy(raw[0..cut]))
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(raw[cut..raw.len()])
+    buf = move rest
+    lines
+}
+
+/// 届いた行を画面に送る。JSONでない行は、説明の文字として `text` に足す。
+priv fn send_events(lines: Vec<str>, mut text: str, out: std.sync.Channel<Msg>, waker: terminal.Waker) needs { terminal.TermWakeSys } {
+    let events: Vec<GoEvent> = []
+    for line in lines {
+        if parse_go_event(line) is .Some(e) { events.push(e) } else { text.push(line); text.push("\n") }
+    }
+    if !events.is_empty() { tell(out, waker, .Test(.Events(move events))) }
+}
+
+priv fn run_go(
+    root: str,
+    args: Vec<str>,
+    label: str,
+    targets: Vec<TestTarget>,
+    cmds: std.sync.Channel<TestCmd>,
+    out: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+) -> RunEnd needs { std.sys.Process, terminal.TermWakeSys } {
+    tell(out, waker, .Test(.Begin { label: label.clone(), targets: targets.clone() }))
+    let cmd = std.sys.Command { args: args.clone(), cwd: root.clone(), ..std.sys.command("go") }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, ..std.sys.SpawnOptions.piped() }) catch {
+        std.sys.IoError { kind, .. } => {
+            tell(out, waker, .Test(.End { finished: true, trouble: "go を起動できません: ${io_text(kind)}" }))
+            return .Done
+        }
+    }
+    let buf = std.bytes.Bytes.new()
+    let text = ""
+    let seen = false
+    let eof = false
+    while !eof {
+        match cmds.try_recv() {
+            .Ok(next) => {
+                std.sys.IoChild.abort(move child)
+                tell(out, waker, .Test(.End { finished: false, trouble: "" }))
+                return .Changed(next.clone())
+            }
+            .Err(.Closed) => { std.sys.IoChild.abort(move child); return .Stop }
+            .Err(_) => {}
+        }
+        let n: Option<u64> = try { .Some(child.read_stdout_within(mut buf, 100_000_000)?) } catch {
+            std.sys.IoError { kind, .. } => if kind is .TimedOut { .None } else { .Some(0) },
+        }
+        eof = n is .Some(k) && k == 0
+        let lines = take_text_lines(mut buf)
+        if !lines.is_empty() { seen = true; send_events(lines, mut text, out, waker) }
+    }
+    if buf.len() > 0 {
+        let last: Vec<str> = [std.text.from_utf8_lossy(buf.view_of())]
+        send_events(last, mut text, out, waker)
+    }
+    let trouble = try {
+        let o = std.sys.IoChild.close(move child)?
+        text.push(o.stderr)
+        // テストの失敗は JSON で届いている。何も届かずに失敗したときだけ、説明を出す。
+        if exit_ok(o) || seen { "" } else if text.is_empty() { "go test が失敗しました" } else { text.clone() }
+    } catch { std.sys.IoError { kind, .. } => "go test の結果を受け取れません: ${io_text(kind)}" }
+    if !text.is_empty() { tell(out, waker, .Test(.Stderr(text))) }
+    tell(out, waker, .Test(.End { finished: true, trouble }))
+    .Done
+}
+
+priv fn base_args(root_args: [str]) -> Vec<str> {
+    let out: Vec<str> = ["test", "-json"]
+    for a in root_args { out.push(a.clone()) }
+    out
+}
+
+/// 予定を順に動かす。途中で新しい指示が来たら、終わっていない分と合わせてやり直す。
+pub fn test_worker(
+    root: str,
+    cmds: std.sync.Channel<TestCmd>,
+    out: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+) needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys } {
+    let none: Vec<TestTarget> = []
+    while true {
+        let first = cmds.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let plan = Plan {}
+        plan.add(root, first)
+        while !plan.is_empty() {
+            let end = if plan.all {
+                run_go(root, base_args(["./..."]), "すべて", none, cmds, out, waker)
+            } else if !plan.dirs.is_empty() {
+                let label = ""
+                for d in plan.dirs { if !label.is_empty() { label.push(" ") }; label.push(d) }
+                run_go(root, base_args(plan.dirs.view_of()), label, none, cmds, out, waker)
+            } else {
+                let t = plan.targets[0].clone()
+                let one: Vec<TestTarget> = [t.clone()]
+                let args = if t.tests.is_empty() { base_args([t.pkg.clone()]) } else { base_args(["-run", run_pattern(t.tests), t.pkg.clone()]) }
+                run_go(root, args, "失敗したテスト ${t.pkg}", one, cmds, out, waker)
+            }
+            match move end {
+                .Stop => return,
+                .Changed(next) => plan.add(root, next),
+                .Done => {
+                    if plan.all { plan.all = false } else if !plan.dirs.is_empty() { plan.dirs.clear() } else { plan.targets = plan.targets[1..plan.targets.len()].to_vec() }
+                }
+            }
+        }
+    }
+}
+
+/// `.go` の変更を見張り、テストのタスクへ知らせる。
+pub fn watch_go(
+    root: str,
+    stop: std.sync.Channel<u8>,
+    cmds: std.sync.Channel<TestCmd>,
+    out: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } {
+    let paths: Vec<str> = [root.clone()]
+    let none: Vec<str> = []
+    try {
+        watch_paths(paths, none, stop) { files => let _ = cmds.send(.Files(files.clone())) }?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            tell(out, waker, .Test(.End { finished: false, trouble: "$root を監視できません: ${io_text(kind)}。a で実行できます" }))
+        }
+    }
+}
