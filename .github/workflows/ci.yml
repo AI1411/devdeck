@@ -43,6 +43,13 @@ jobs:
         run: command -v tmux || brew install tmux
       - run: blood check
       - run: blood lint
+      # 初回だけ、Go の標準ライブラリのビルドに時間がかかる。1件30秒の制限に入らないよう、先に済ませる。
+      - name: Go のキャッシュを作る
+        run: |
+          mkdir -p "$RUNNER_TEMP/warm" && cd "$RUNNER_TEMP/warm"
+          printf 'module warm\n\ngo 1.21\n' > go.mod
+          printf 'package warm\n\nimport ("os"; "testing"; "time")\n\nfunc TestWarm(t *testing.T) { _, _ = os.Stat("x"); time.Sleep(0) }\n' > a_test.go
+          time go test ./...
       - run: blood test
       - run: blood build -o ./devdeck
       - name: 端末で動かす
