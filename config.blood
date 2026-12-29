@@ -328,7 +328,9 @@ priv fn parse_webhook(v: toml.Value) -> HookSpec fails { ConfigError } {
                         out.forward = .Some((host, port))
                     }
                     "auto_forward" => { out.auto_forward = want_bool(e.value, "webhook.auto_forward")? }
-                    _ => fail bad("webhook.${e.key} は知らない項目です（使えるのは port, forward, auto_forward）"),
+                    "reset" => { out.reset = want_str(e.value, "webhook.reset")? }
+                    "check" => { out.check = want_str(e.value, "webhook.check")? }
+                    _ => fail bad("webhook.${e.key} は知らない項目です（使えるのは port, forward, auto_forward, reset, check）"),
                 }
             }
         }
@@ -337,6 +339,7 @@ priv fn parse_webhook(v: toml.Value) -> HookSpec fails { ConfigError } {
     if out.port == 0 { fail bad("webhook に port がありません") }
     if out.forward is .Some(f) { if f.1 == out.port { fail bad("webhook.forward が webhook.port と同じポートです") } }
     if out.auto_forward && out.forward is .None { fail bad("webhook.auto_forward には forward が必要です") }
+    if out.forward is .None && !(out.reset.is_empty() && out.check.is_empty()) { fail bad("webhook.reset と webhook.check には forward が必要です") }
     out
 }
 

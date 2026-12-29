@@ -17,6 +17,7 @@ pub enum Act {
     TestFailed,
     Hunt,
     Replay,
+    Break,
     Reveal,
     Open,
     Close,
@@ -51,7 +52,7 @@ pub enum Act {
 /// 画面の外に働きかける操作か。巻き戻している間は使えない。
 pub fn Act.touches(a: Act) -> bool {
     match a {
-        .TestAll | .TestFailed | .Hunt | .Replay | .Toggle | .Restart | .StartAll | .StopAll | .RestartAll | .Save | .Clear => true,
+        .TestAll | .TestFailed | .Hunt | .Replay | .Break | .Toggle | .Restart | .StartAll | .StopAll | .RestartAll | .Save | .Clear => true,
         _ => false,
     }
 }
@@ -112,6 +113,7 @@ pub fn act_defs() -> Vec<ActDef> {
         def_in(.Tests, .Close, "h ←", "閉じる / 親へ", [k('h'), k(terminal.KEY_LEFT)]),
         def_in(.Tests, .OpenClose, "Enter", "開閉", [k(terminal.KEY_ENTER), k(' ')]),
         def_in(.Hooks, .Replay, "r", "選んだ Webhook を再送", [k('r')]),
+        def_in(.Hooks, .Break, "B", "アプリが壊れる Webhook の並びを探す / やめる", [k('B')]),
         def_in(.Hooks, .Reveal, "v", "伏せたヘッダーを表示 / 伏せる", [k('v')]),
         def(.Go(.Procs), "1", "プロセスのタブ", [k('1')]),
         def(.Go(.Tests), "2", "テストのタブ", [k('2')]),

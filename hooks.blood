@@ -15,6 +15,10 @@ pub struct HookSpec {
     /// 送り先。この端末のアドレスだけ。
     pub forward: Option<(str, u16)> = .None,
     pub auto_forward: bool = false,
+    /// 壊れる並びを探すとき、毎回の始めに状態を戻すコマンド。
+    pub reset: str = "",
+    /// 送り終えた後に、壊れていないかを調べるコマンド。0以外で終われば壊れたとみなす。
+    pub check: str = "",
 }
 
 /// 一覧の1行。
@@ -45,6 +49,7 @@ pub enum HookMsg {
     Trouble(str),
     Arrived { item: HookItem, record: HookRecord },
     Sent { id: str, how: HookSent },
+    Break(BreakMsg),
 }
 
 priv fn hook_item(r: HookRecord) -> Option<HookItem> needs { std.sys.Clock } {
@@ -217,7 +222,7 @@ priv fn hook_worker(
     dir: str,
     auto_forward: bool,
     stop: std.sync.Channel<u8>,
-    replays: std.sync.Channel<str>,
+    replays: std.sync.Channel<HookCmd>,
     out: std.sync.Channel<Msg>,
     waker: terminal.Waker,
 ) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, terminal.TermWakeSys } {
@@ -241,7 +246,7 @@ priv fn hook_worker(
             }
         }
         answer(fd, status)
-        if status == 200 && auto_forward { let _ = replays.send(id) }
+        if status == 200 && auto_forward { let _ = replays.send(.Replay(id)) }
     }
 }
 
@@ -251,7 +256,7 @@ pub fn hook_server(
     dir: str,
     auto_forward: bool,
     stop: std.sync.Channel<u8>,
-    replays: std.sync.Channel<str>,
+    replays: std.sync.Channel<HookCmd>,
     out: std.sync.Channel<Msg>,
     waker: terminal.Waker,
 ) needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs, terminal.TermWakeSys } {
@@ -294,7 +299,7 @@ pub fn hook_server(
 }
 
 /// 応答のコードと、それが届くまでの時間。
-priv fn send_record(r: HookRecord, to: (str, u16), replays: std.sync.Channel<str>, on_status: (HookSent) -> ()) needs { std.sys.Net, std.sys.Clock } {
+priv fn send_record(r: HookRecord, to: (str, u16), replays: std.sync.Channel<HookCmd>, on_status: (HookSent) -> ()) needs { std.sys.Net, std.sys.Clock } {
     let head = parse_hook_head(r.raw_head) catch { BadRequest { .. } => { on_status(.Failed("保存した内容を読めません")); return } }
     let data = replay_request(head, r.body, to.0, to.1)
     let began = std.sys.Clock.now()
@@ -351,22 +356,53 @@ pub fn final_status(raw: [u8]) -> Option<u64> {
     .None
 }
 
-/// 頼まれた順に、`to` へ送り直す。`replays` が閉じられたら終わる。
+/// 1回送り、結果を返す。
+pub fn send_once(r: HookRecord, to: (str, u16), replays: std.sync.Channel<HookCmd>) -> HookSent needs { std.sys.Net, std.sys.Clock } {
+    let last = HookSent.Sending
+    send_record(r, to, replays) { how => last = how.clone() }
+    last
+}
+
+/// 選んだものから、前に届いたものへ `BREAK_POOL` 件まで。
+priv fn break_pool(dir: str, id: str) -> Vec<str> needs { std.sys.Fs } {
+    let ids = hook_ids(dir) catch { std.sys.IoError { .. } => [id.clone()].to_vec() }
+    let out: Vec<str> = []
+    for k in 0..ids.len() {
+        let one = ids[ids.len() - 1 - k]
+        if (one == id || !out.is_empty()) && out.len() < BREAK_POOL { out.push(one.clone()) }
+    }
+    out
+}
+
+/// 頼まれた順に、`plan.to` へ送り直す。`replays` が閉じられたら終わる。
 pub fn replay_worker(
     dir: str,
-    to: (str, u16),
-    replays: std.sync.Channel<str>,
+    plan: BreakPlan,
+    replays: std.sync.Channel<HookCmd>,
     out: std.sync.Channel<Msg>,
     waker: terminal.Waker,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, terminal.TermWakeSys } {
+) needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Fs, terminal.TermWakeSys } {
+    let waiting: Vec<HookCmd> = []
     while true {
-        let id = replays.recv() catch { std.sync.ChannelClosed { .. } => return }
-        if replays.is_closed() { return }
-        tell(out, waker, .Hook(.Sent { id: id.clone(), how: .Sending }))
-        if load_hook(dir, id) is .Some(r) {
-            send_record(r, to, replays) { how => tell(out, waker, .Hook(.Sent { id: id.clone(), how: how.clone() })) }
+        let cmd = if waiting.is_empty() {
+            replays.recv() catch { std.sync.ChannelClosed { .. } => return }
         } else {
-            tell(out, waker, .Hook(.Sent { id: id.clone(), how: .Failed("保存したファイルがありません") }))
+            let first = waiting[0].clone()
+            waiting = waiting[1..waiting.len()].to_vec()
+            first
+        }
+        if replays.is_closed() { return }
+        match cmd {
+            .StopBreak => {}
+            .Break(id) => run_break(plan, dir, break_pool(dir, id), replays, mut waiting, out, waker),
+            .Replay(id) => {
+                tell(out, waker, .Hook(.Sent { id: id.clone(), how: .Sending }))
+                if load_hook(dir, id) is .Some(r) {
+                    send_record(r, plan.to, replays) { how => tell(out, waker, .Hook(.Sent { id: id.clone(), how: how.clone() })) }
+                } else {
+                    tell(out, waker, .Hook(.Sent { id: id.clone(), how: .Failed("保存したファイルがありません") }))
+                }
+            }
         }
     }
 }

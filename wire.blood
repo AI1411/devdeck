@@ -117,6 +117,9 @@ pub fn App.as_moments(a: App) -> Vec<Moment> {
         out.push(Moment { at: a.now, msg: .Test(.Hunt(if h.end is .Some(end) { HuntMsg.End { done: h.done, end: end.clone() } } else { HuntMsg.Done(h.done) })) })
     }
     if !a.hooks.items.is_empty() { out.push(Moment { at: a.now, msg: .Hook(.Loaded(a.hooks.items.clone())) }) }
+    if a.hooks.hunt is .Some(b) {
+        out.push(Moment { at: a.now, msg: .Hook(.Break(if b.end is .Some(end) { BreakMsg.End { tries: b.tries, end: end.clone() } } else { BreakMsg.Tried { tries: b.tries, best: b.best } })) })
+    }
     if a.hooks.listening { out.push(Moment { at: a.now, msg: .Hook(.Listening) }) }
     if !a.hooks.trouble.is_empty() { out.push(Moment { at: a.now, msg: .Hook(.Trouble(a.hooks.trouble.clone())) }) }
     if a.db.ever { out.push(Moment { at: a.now, msg: .Db(.Rows { rows: a.db.rows.clone(), at_ns: a.db.ok_ns }) }) }

@@ -22,6 +22,7 @@ pub struct HooksView {
     pub at: Pos = Pos { top: 0, follow: false },
     pub list_top: u64 = 0,
     /// 選んだ1件の中身を出せないときの説明。
+    pub hunt: Option<BreakView> = .None,
     pub absent: str = "保存したファイルを読めません",
     priv lines: Vec<str> = [],
     /// `lines` を作ったときの横幅。0 なら作り直す。
@@ -52,10 +53,65 @@ pub fn HooksView.apply(mut h: HooksView, move msg: HookMsg, seen: bool) {
             h.items.push(item)
             if h.items.len() > HOOK_KEEP { h.items = h.items[h.items.len() - HOOK_KEEP..h.items.len()].to_vec() }
         }
+        .Break(m) => {
+            h.hunt = .Some(BreakView.after(h.hunt, m))
+            // 結果を、選んだ1件の内容の代わりに出す。
+            h.at = Pos { top: 0, follow: false }
+            h.lines_width = 0
+        }
         .Sent { id, how } => {
             for i in 0..h.items.len() { if h.items[i].id == id { h.items[i].sent = .Some(how.clone()) } }
         }
     }
+}
+
+/// 壊れる並びを探した様子。
+pub struct BreakView {
+    pub tries: u64 = 0,
+    pub best: Option<u64> = .None,
+    pub end: Option<BreakEnd> = .None,
+}
+
+pub fn BreakView.after(was: Option<BreakView>, move m: BreakMsg) -> BreakView {
+    match move m {
+        .Begin => BreakView {},
+        .Tried { tries, best } => BreakView { tries, best },
+        .End { tries, end } => BreakView { tries, best: if was is .Some(w) { w.best } else { .None }, end: .Some(end) },
+    }
+}
+
+pub fn BreakView.lines(b: BreakView) -> Vec<str> {
+    let out: Vec<str> = []
+    if b.end is .None {
+        out.push("壊れる並びを探しています  ${b.tries}/$BREAK_TRIES 通り")
+        out.push(if b.best is .Some(n) { "壊れる並びが見つかり、短くしています（今は $n 件）" } else { "まだ壊れていません" })
+        out.push("")
+        out.push("B でやめます")
+    } else if b.end is .Some(end) {
+        match end {
+            .Clean => {
+                out.push("${b.tries} 通りの並びを送りましたが、壊れませんでした。")
+                out.push("壊れないことを確かめたわけではありません。")
+            }
+            .Stopped(why) => { out.push("やめました（${b.tries} 通り送ったところ）"); out.push(why.clone()) }
+            .Found { steps, why, first_len, again } => {
+                out.push("${steps.len()} 件の並びで壊れました")
+                out.push("理由: $why")
+                out.push("")
+                for i in 0..steps.len() {
+                    out.push("${i + 1}. ${steps[i].text}${if i == 0 { "" } else { "  （${gap_text(steps[i].gap)}）" }}")
+                    out.push("   .devdeck/webhooks/${steps[i].id}.http")
+                }
+                out.push("")
+                out.push("最後に $BREAK_AGAIN 回送り直し、$again 回壊れました。")
+                if again < BREAK_AGAIN { out.push("毎回は壊れません。タイミングか、前の回の影響が関係しています。") }
+                out.push("最初に見つけた並びは $first_len 件、送ったのは ${b.tries} 通りです。")
+            }
+        }
+        out.push("")
+        out.push("j / k で Webhook の内容に戻ります")
+    }
+    out
 }
 
 /// 選んだ1件の内容を受け取る。
@@ -84,7 +140,10 @@ priv fn HooksView.row_of(h: HooksView) -> u64 {
     h.items.len().saturating_sub(1)
 }
 
+pub fn HooksView.breaking(h: HooksView) -> bool { h.hunt is .Some(b) && b.end is .None }
+
 pub fn HooksView.pick(mut h: HooksView, id: str) {
+    if h.hunt is .Some(b) && b.end is .Some(_) { h.hunt = .None; h.lines_width = 0 }
     h.sel = id.clone()
     h.follow = h.items.len() > 0 && h.items[h.items.len() - 1].id == id
 }
@@ -109,7 +168,9 @@ priv fn HooksView.build(mut h: HooksView, width: u64) {
     if h.lines_width == width { return }
     h.lines_width = width
     let out: Vec<str> = []
-    if h.record is .Some(r) {
+    if h.hunt is .Some(b) {
+        for line in b.lines() { wrap_line(line, width, mut out) }
+    } else if h.record is .Some(r) {
         let head = parse_hook_head(r.raw_head) catch { BadRequest { .. } => HookHead { method: "", target: "", headers: [] } }
         wrap_line("${head.method} ${clean_text(std.bytes.of_str(head.target))}", width, mut out)
         for x in head.headers {
@@ -193,7 +254,7 @@ pub fn HooksView.draw(mut h: HooksView, mut v: tui.View<Msg>) {
             v.col_keyed("hook-body", width: .Fill, height: .Fill, clip: true, padding: .x(1)) { v =>
                 if h.items.is_empty() {
                     v.text("まだ届いていません。どのパスとメソッドでも受け取ります。", wrap: true, foreground: th.quiet.foreground)
-                } else if h.record is .None {
+                } else if h.record is .None && h.hunt is .None {
                     v.text(h.absent, foreground: th.danger.foreground)
                 }
                 let top = pos_top(h.at, 0, h.lines.len(), rows)

@@ -118,6 +118,10 @@ expect "Authorization: ••••"
 ! tmux capture-pane -pt "$session" | grep -q smoke-secret || fail "伏せるヘッダーが見えている"
 tmux send-keys -t "$session" r
 expect "→501"
+# web は POST に必ず 501 を返すので、1件で壊れる。
+tmux send-keys -t "$session" B B
+expect "1 件の並びで壊れました"
+expect "3 回送り直し、3 回壊れました"
 [ "$(ls "$dir/.devdeck/webhooks" | wc -l)" -eq 1 ] || fail "Webhook が保存されていない"
 
 # 巻き戻し。過去の画面では操作が効かず、戻ると今の画面になる。
