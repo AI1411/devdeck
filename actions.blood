@@ -40,9 +40,18 @@ pub enum Act {
     Unsearch,
     Save,
     Clear,
+    Rewind,
     Palette,
     Help,
     Quit,
+}
+
+/// 画面の外に働きかける操作か。巻き戻している間は使えない。
+pub fn Act.touches(a: Act) -> bool {
+    match a {
+        .TestAll | .TestFailed | .Replay | .Toggle | .Restart | .StartAll | .StopAll | .RestartAll | .Save | .Clear => true,
+        _ => false,
+    }
 }
 
 @derive(Copy)
@@ -105,6 +114,7 @@ pub fn act_defs() -> Vec<ActDef> {
         def(.Go(.Tests), "2", "テストのタブ", [k('2')]),
         def(.Go(.Hooks), "3", "Webhook のタブ", [k('3')]),
         def(.Go(.Db), "4", "DB のタブ", [k('4')]),
+        def(.Rewind, "b", "巻き戻して見る / 今に戻る", [k('b')]),
         def(.Palette, "^p", "コマンドパレット", [ctrl('p')]),
         def(.Help, "?", "キー操作の一覧", [k('?')]),
         def(.Quit, "q ^c", "すべて止めて終了（2回で強制）", [k('q'), ctrl('c')]),

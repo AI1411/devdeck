@@ -1,0 +1,113 @@
+namespace devdeck
+
+
+priv fn sample_deck(n: u64) -> Deck {
+    let specs: Vec<ProcSpec> = []
+    for i in 0..n { specs.push(ProcSpec { name: "proc$i", command: "run $i", cwd: "/" }) }
+    Deck.new(App.new("devdeck.toml", specs))
+}
+
+
+priv fn heard(mut d: Deck, at: u64, text: str) {
+    let _ = d.apply(at, .Output { proc: 0, bytes: std.bytes.of_str(text) })
+}
+
+priv fn screen(mut d: Deck, now: u64) -> str {
+    let t = tui.TestApp.new<Msg>(100, 20)
+    t.draw { mut v => d.draw(now, mut v) }
+    let out = ""
+    for y in 0..20 { out.push(t.row(y)); out.push("\n") }
+    out
+}
+
+priv fn crash_story() -> Deck {
+    let d = sample_deck(1)
+    let _ = d.apply(1 * SEC, .Changed { proc: 0, phase: .Running { pid: 10 } })
+    heard(mut d, 2 * SEC, "before\n")
+    let _ = d.apply(5 * SEC, .Changed { proc: 0, phase: .Exited { code: 3 } })
+    heard(mut d, 8 * SEC, "after\n")
+    d
+}
+
+test "opens at the latest failure and returns to the present" {
+    let d = crash_story()
+    let cmds = std.sync.Channel.new<Cmd>(0)
+    defer std.sync.Channel.release(move cmds)
+    let _ = d.on_event(9 * SEC, key('b'), b"", cmds)
+    let past = screen(mut d, 9 * SEC)
+    assert past.contains("巻き戻し 00:00:05")
+    assert past.contains("proc0: 終了 3")
+    assert past.contains("before")
+    assert !past.contains("after")
+    let _ = d.on_event(9 * SEC, key(terminal.KEY_ESCAPE), b"", cmds)
+    let present = screen(mut d, 9 * SEC)
+    assert present.contains("after")
+    assert !present.contains("巻き戻し")
+}
+
+test "moves by a second and by events" {
+    let d = crash_story()
+    let cmds = std.sync.Channel.new<Cmd>(0)
+    defer std.sync.Channel.release(move cmds)
+    let _ = d.on_event(9 * SEC, key('b'), b"", cmds)
+    let _ = d.on_event(9 * SEC, key(terminal.KEY_LEFT), b"", cmds)
+    assert screen(mut d, 9 * SEC).contains("巻き戻し 00:00:02")
+    let _ = d.on_event(9 * SEC, key('['), b"", cmds)
+    let started = screen(mut d, 9 * SEC)
+    assert started.contains("proc0: 稼働")
+    assert !started.contains("before")
+    let _ = d.on_event(9 * SEC, key(']'), b"", cmds)
+    assert screen(mut d, 9 * SEC).contains("proc0: 終了 3")
+    let _ = d.on_event(9 * SEC, key(terminal.KEY_RIGHT), b"", cmds)
+    assert screen(mut d, 9 * SEC).contains("after")
+}
+
+test "keeps recording while looking at the past, and never sends commands" {
+    let d = crash_story()
+    let cmds = std.sync.Channel.new<Cmd>(0)
+    defer std.sync.Channel.release(move cmds)
+    let _ = d.on_event(9 * SEC, key('b'), b"", cmds)
+    let before = screen(mut d, 9 * SEC)
+    heard(mut d, 9 * SEC, "live\n")
+    // 記録の総数だけが変わる。
+    assert !screen(mut d, 9 * SEC).contains("live")
+    assert before.contains("before")
+    let acts: Vec<u32> = ['s', 'r', 'S', 'R', 't', 'p', 'c', 'w']
+    for c in acts { let _ = d.on_event(9 * SEC, key(c), b"", cmds) }
+    let sent: Vec<Cmd> = []
+    let _ = cmds.drain(mut sent)
+    assert sent.is_empty()
+    assert d.app.asks.is_empty()
+    let _ = d.on_event(9 * SEC, key(terminal.KEY_ESCAPE), b"", cmds)
+    assert screen(mut d, 9 * SEC).contains("live")
+}
+
+test "drops the oldest records but keeps their effect" {
+    let d = sample_deck(1)
+    d.history.limit = 4096
+    let _ = d.apply(SEC, .Changed { proc: 0, phase: .Running { pid: 10 } })
+    for i in 0u64..200 { heard(mut d, (i + 2) * SEC, "line $i\n") }
+    assert d.history.dropped > 0
+    let oldest = d.history.view_at(d.history.dropped)
+    assert oldest.procs[0].phase == Phase.Running { pid: 10 }
+    let r = Rewind.at(d.history, d.app, 0)
+    assert r.pos == d.history.dropped
+}
+
+test "going forward step by step equals rebuilding from the start" {
+    let d = sample_deck(2)
+    for i in 0u64..50 {
+        let _ = d.apply(i * SEC, .Output { proc: i % 2, bytes: std.bytes.of_str(if i % 3 == 0 { "half $i" } else { " line $i\n" }) })
+        if i % 7 == 0 { let _ = d.apply(i * SEC, .Changed { proc: i % 2, phase: .Running { pid: (100 + i).to_u32() } }) }
+    }
+    let walk = Rewind.at(d.history, d.app, 0)
+    for n in 0..d.history.end() + 1 {
+        walk.go(d.history, n)
+        let fresh = Rewind.at(d.history, d.app, n)
+        let a = tui.TestApp.new<Msg>(80, 16)
+        a.draw { mut v => walk.view.draw(mut v) }
+        let b = tui.TestApp.new<Msg>(80, 16)
+        b.draw { mut v => fresh.view.draw(mut v) }
+        for y in 0..16 { assert a.row(y) == b.row(y) }
+    }
+}

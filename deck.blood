@@ -1,0 +1,120 @@
+/// 今の画面、記録、巻き戻しをまとめたもの。`main` と、レポートの再生が使う。
+namespace devdeck
+
+pub struct Deck {
+    pub app: App,
+    pub history: History,
+    pub past: Option<Rewind> = .None,
+    /// 記録の時刻に足すと、この地域の壁時計になる差。
+    pub offset_ns: i64 = 0,
+}
+
+pub fn Deck.new(move app: App, offset_ns: i64 = 0) -> Deck {
+    let history = History.new(app)
+    Deck { app, history, offset_ns }
+}
+
+/// 記録に残す形にする。`ps` と `lsof` の結果は、起動したプロセスの分だけにする。
+priv fn slim(a: App, move m: Msg) -> Msg {
+    let ours: Vec<u32> = []
+    for p in a.procs { for id in p.members { ours.push(id) } }
+    match move m {
+        .Table(.Some(rows)) => {
+            let keep: Vec<PsRow> = []
+            for r in rows { if ours.contains(r.pid) { keep.push(r) } }
+            .Table(.Some(keep))
+        }
+        .Ports(.Some(rows)) => {
+            let keep: Vec<PortRow> = []
+            for r in rows { if ours.contains(r.pid) { keep.push(r) } }
+            .Ports(.Some(keep))
+        }
+        other => other,
+    }
+}
+
+pub fn Deck.apply(mut d: Deck, now: u64, move msg: Msg) -> tui.Action {
+    d.app.now = now
+    if !recordable(msg) {
+        // 画面を動かすだけのもの。見えている側に当てる。
+        if !(msg is .AllStopped) && d.past is .Some(_) {
+            let held = std.mem.take(mut d.past)
+            if move held is .Some(r) {
+                let _ = r.view.apply(move msg)
+                r.fill_hook(d.history)
+                d.past = .Some(move r)
+            }
+            return .Redraw
+        }
+        return d.app.apply(move msg)
+    }
+    let kept = msg.clone()
+    let act = d.app.apply(move msg)
+    d.history.push(now, slim(d.app, move kept))
+    act
+}
+
+pub fn Deck.toggle_past(mut d: Deck) {
+    if d.past is .Some(_) { d.past = .None; return }
+    if d.history.is_empty() { d.app.flash = "まだ記録がありません"; return }
+    d.past = .Some(Rewind.open(d.history, d.app))
+}
+
+/// 画面が頼んだことのうち、ここで済むものを行い、残りを `app.asks` に置く。
+priv fn Deck.own_asks(mut d: Deck, move more: Vec<Ask>) {
+    let asks = std.mem.take(mut d.app.asks)
+    for a in more { asks.push(a.clone()) }
+    for a in asks { if a is .Rewind { d.toggle_past() } else { d.app.asks.push(a.clone()) } }
+}
+
+/// 巻き戻しの表示だけで使うキー。使ったら true。
+priv fn past_key(mut r: Rewind, h: History, ev: terminal.Event) -> bool {
+    if pressed(ev, terminal.KEY_LEFT) { r.step(h, false); return true }
+    if pressed(ev, terminal.KEY_RIGHT) { r.step(h, true); return true }
+    if pressed(ev, '[') { r.jump(h, false); return true }
+    if pressed(ev, ']') { r.jump(h, true); return true }
+    if pressed(ev, '{') { r.go(h, h.dropped); return true }
+    if pressed(ev, '}') { r.go(h, h.end()); return true }
+    false
+}
+
+pub fn Deck.on_event(mut d: Deck, now: u64, ev: terminal.Event, raw: [u8], cmds: std.sync.Channel<Cmd>) -> tui.Action {
+    d.app.now = now
+    let quit = pressed(ev, 'c', terminal.MOD_CTRL)
+    if d.past is .Some(_) && !quit {
+        let held = std.mem.take(mut d.past)
+        if move held is .Some(r) {
+            if r.view.mode == Mode.Normal {
+                // q で終わってしまうと驚くので、ここでは今の画面に戻るだけにする。
+                if pressed(ev, terminal.KEY_ESCAPE) || pressed(ev, 'q') { return .Redraw }
+                if past_key(mut r, d.history, ev) { d.past = .Some(move r); return .Redraw }
+            }
+            let act = r.view.on_event(ev, raw, cmds)
+            r.fill_hook(d.history)
+            let asks = std.mem.take(mut r.view.asks)
+            d.past = .Some(move r)
+            d.own_asks(move asks)
+            return act
+        }
+    }
+    if quit { d.past = .None }
+    let act = d.app.on_event(ev, raw, cmds)
+    d.own_asks([])
+    act
+}
+
+/// 見えている側の画面。
+pub fn Deck.draw(mut d: Deck, now: u64, mut v: tui.View<Msg>) {
+    d.app.now = now
+    let held = std.mem.take(mut d.past)
+    if move held is .Some(r) {
+        r.view.banner = r.banner(d.history, now, d.offset_ns)
+        r.view.flash = d.app.flash.clone()
+        r.view.draw(mut v)
+        // 大きさは、今の画面に戻ったときと、プロセスへの連絡にも使う。
+        d.app.log_rows = r.view.log_rows
+        d.past = .Some(move r)
+        return
+    }
+    d.app.draw(mut v)
+}

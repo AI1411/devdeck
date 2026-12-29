@@ -1,0 +1,233 @@
+/// 届いた `Msg` の記録と、過去の画面の作り直し。
+///
+/// 画面の状態は `Msg` と時刻だけで決まるので、順に当て直せば、その時点の画面になる。
+/// どの関数も `needs` を持たないため、作り直しがファイル、通信、プロセスに触れることはない。
+namespace devdeck
+
+/// 記録に使うメモリの目安。超えたら古いものから捨てる。
+pub const HISTORY_BYTES: u64 = 16 * 1024 * 1024
+
+/// 左右のキーで1回に動く長さ。
+priv const STEP_NS: u64 = 1_000_000_000
+
+/// 記録した1つ。
+pub struct Moment { pub at: u64, pub msg: Msg }
+
+pub struct History {
+    /// 捨てた記録までを当てた状態。
+    priv base: App,
+    priv items: std.VecDeque<Moment>,
+    /// 捨てた件数。位置は、捨てた分も数えた番号で表す。
+    pub dropped: u64 = 0,
+    priv bytes: u64 = 0,
+    pub limit: u64 = HISTORY_BYTES,
+}
+
+pub fn History.new(base: App) -> History { History { base: base.clone(), items: std.VecDeque.new<Moment>() } }
+
+pub fn History.end(h: History) -> u64 { h.dropped + h.items.len() }
+
+pub fn History.is_empty(h: History) -> bool { h.items.is_empty() }
+
+/// `n` 番目の記録。捨てたか、まだないなら `.None`。
+pub fn History.at(h: History, n: u64) -> Option<Moment> {
+    if n < h.dropped { return .None }
+    if h.items.get(n - h.dropped) is .Some(m) { .Some(m.to_owned()) } else { .None }
+}
+
+priv fn History.time(h: History, n: u64) -> u64 {
+    if n >= h.dropped && h.items.get(n - h.dropped) is .Some(m) { m.at } else { 0 }
+}
+
+/// だいたいの大きさ。
+priv fn weight(m: Msg) -> u64 {
+    64 + match m {
+        .Output { bytes, .. } => bytes.len(),
+        .Notice { text, .. } => text.len(),
+        .Table(.Some(rows)) => rows.len() * 32,
+        .Ports(.Some(rows)) => rows.len() * 16,
+        .Test(.Events(events)) => {
+            let n: u64 = 0
+            for e in events { n += 128 + e.output.len() + e.pkg.len() + e.name.len() }
+            n
+        }
+        .Test(.Stderr(text)) => text.len(),
+        .Hook(.Loaded(items)) => items.len() * 128,
+        .Hook(.Arrived { record, .. }) => 256 + record.raw_head.len() + record.body.len(),
+        .Db(.Rows { rows, .. }) => {
+            let n: u64 = 0
+            for r in rows { n += 128 + r.query.len() }
+            n
+        }
+        _ => 0,
+    }
+}
+
+/// 記録するもの。画面を動かしただけのものは残さない。
+pub fn recordable(m: Msg) -> bool {
+    match m {
+        .Output { .. } | .Changed { .. } | .Notice { .. } | .Table(_) | .Ports(_) | .Test(_) | .Hook(_) | .Db(_) => true,
+        _ => false,
+    }
+}
+
+pub fn History.push(mut h: History, at: u64, move msg: Msg) {
+    h.bytes += weight(msg)
+    h.items.push_back(Moment { at, msg })
+    while h.bytes > h.limit && h.items.len() > 1 {
+        if move h.items.pop_front() is .Some(old) {
+            h.bytes = h.bytes.saturating_sub(weight(old.msg))
+            h.dropped += 1
+            h.base.now = old.at
+            let _ = h.base.apply(old.msg)
+        }
+    }
+}
+
+/// `n` 番目の直前までを当てた画面。
+pub fn History.view_at(h: History, n: u64) -> App {
+    let a = h.base.clone()
+    a.frozen = true
+    a.hooks.absent = "この記録には中身が残っていません"
+    a.now = h.time(h.dropped)
+    h.forward(mut a, h.dropped, n)
+    a
+}
+
+/// `from` まで当ててある画面を `to` まで進める。
+priv fn History.forward(h: History, mut a: App, from: u64, to: u64) {
+    for k in from..to {
+        if h.at(k) is .Some(m) {
+            a.now = m.at
+            let _ = a.apply(m.msg)
+        }
+    }
+}
+
+/// 目印になる出来事。
+@derive(Eq, Show)
+pub struct Event { pub text: str, pub bad: bool }
+
+pub fn event_of(m: Msg, names: Vec<str>) -> Option<Event> {
+    match m {
+        .Changed { proc, phase } => {
+            let name = if proc < names.len() { names[proc].clone() } else { "?" }
+            match phase {
+                .Running { .. } => .Some(Event { text: "$name: 稼働", bad: false }),
+                .Stopped => .Some(Event { text: "$name: 停止", bad: false }),
+                .Exited { code } => .Some(Event { text: if code == 0 { "$name: 完了" } else { "$name: 終了 $code" }, bad: code != 0 }),
+                .Crashed { signal } => .Some(Event { text: "$name: SIG $signal", bad: true }),
+                .Retrying { .. } => .Some(Event { text: "$name: 終了、再起動待ち", bad: true }),
+                .Unready { .. } => .Some(Event { text: "$name: 準備が間に合わない", bad: true }),
+                .Failed => .Some(Event { text: "$name: 起動失敗", bad: true }),
+                _ => .None,
+            }
+        }
+        .Test(.Events(events)) => {
+            for e in events { if e.action == "fail" && !e.name.is_empty() { return .Some(Event { text: "テスト失敗: ${e.name}", bad: true }) } }
+            .None
+        }
+        .Hook(.Arrived { item, .. }) => .Some(Event { text: "Webhook: ${item.method} ${item.target}", bad: false }),
+        .Hook(.Sent { how: .Failed(why), .. }) => .Some(Event { text: "Webhook の再送に失敗: $why", bad: true }),
+        .Db(.Down { why, .. }) => .Some(Event { text: "DB: $why", bad: true }),
+        _ => .None,
+    }
+}
+
+/// 巻き戻しの表示。
+pub struct Rewind {
+    pub view: App,
+    /// この番号の直前まで当ててある。
+    pub pos: u64,
+    /// 直前の出来事。
+    pub label: str = "",
+}
+
+/// 一番新しい悪い出来事の直後から始める。なければ今の画面から。
+pub fn Rewind.open(h: History, now: App) -> Rewind {
+    let names = now.names()
+    let n = h.end()
+    while n > h.dropped {
+        n -= 1
+        if h.at(n) is .Some(m) && event_of(m.msg, names) is .Some(e) && e.bad { return Rewind.at(h, now, n + 1) }
+    }
+    Rewind.at(h, now, h.end())
+}
+
+/// `like` と同じタブと選択で、`pos` の画面を開く。
+pub fn Rewind.at(h: History, like: App, pos: u64) -> Rewind {
+    let to = std.num.clamp<u64>(pos, h.dropped, h.end())
+    let r = Rewind { view: h.view_at(to), pos: to }
+    r.view.look_like(like)
+    r.relabel(h)
+    r
+}
+
+priv fn Rewind.relabel(mut r: Rewind, h: History) {
+    r.label = ""
+    if r.pos > h.dropped && h.at(r.pos - 1) is .Some(m) && event_of(m.msg, r.view.names()) is .Some(e) { r.label = e.text.clone() }
+    // 保存したファイルは読まない。選んだ Webhook の中身は、記録の中から探す。
+    r.fill_hook(h)
+}
+
+/// 選んでいる Webhook の中身を、記録から出す。
+pub fn Rewind.fill_hook(mut r: Rewind, h: History) {
+    if !r.view.hooks.wants_record() { return }
+    for k in h.dropped..r.pos {
+        if h.at(k) is .Some(m) && m.msg is .Hook(.Arrived { record, .. }) && record.id == r.view.hooks.sel { r.view.hooks.show(record.clone()); return }
+    }
+}
+
+pub fn Rewind.go(mut r: Rewind, h: History, pos: u64) {
+    let to = std.num.clamp<u64>(pos, h.dropped, h.end())
+    if to >= r.pos && r.pos >= h.dropped {
+        h.forward(mut r.view, r.pos, to)
+        r.pos = to
+        r.relabel(h)
+    } else {
+        r = Rewind.at(h, r.view, to)
+    }
+}
+
+/// 1秒分、最低でも1つ動く。
+pub fn Rewind.step(mut r: Rewind, h: History, forward: bool) {
+    let n = r.pos
+    if forward {
+        if n >= h.end() { return }
+        let until = h.time(n) + STEP_NS
+        while n < h.end() && h.time(n) < until { n += 1 }
+    } else {
+        if n <= h.dropped { return }
+        let until = h.time(n - 1).saturating_sub(STEP_NS)
+        n -= 1
+        while n > h.dropped && h.time(n - 1) > until { n -= 1 }
+    }
+    r.go(h, n)
+}
+
+/// 前か次の出来事の直後へ動く。
+pub fn Rewind.jump(mut r: Rewind, h: History, forward: bool) {
+    let names = r.view.names()
+    if forward {
+        for k in r.pos..h.end() {
+            if h.at(k) is .Some(m) && event_of(m.msg, names) is .Some(_) { r.go(h, k + 1); return }
+        }
+        r.go(h, h.end())
+    } else {
+        let k = r.pos.saturating_sub(1)
+        while k > h.dropped {
+            k -= 1
+            if h.at(k) is .Some(m) && event_of(m.msg, names) is .Some(_) { r.go(h, k + 1); return }
+        }
+        r.go(h, h.dropped)
+    }
+}
+
+/// 上の行に出す、いつの画面か。`offset_ns` は、記録の時刻を壁時計に直す差。
+pub fn Rewind.banner(r: Rewind, h: History, now: u64, offset_ns: i64) -> str {
+    let at = r.view.now
+    let clock = std.time.format_civil(std.time.utc(std.time.Timestamp { ns: at.to_i64() + offset_ns }), "%H:%M:%S")
+    let ago = if now > at { "（${uptime_text(now - at)}前）" } else { "" }
+    let what = if r.label.is_empty() { "" } else { "  ${r.label}" }
+    "◀ 巻き戻し $clock$ago$what  ${r.pos - h.dropped}/${h.end() - h.dropped}"
+}
