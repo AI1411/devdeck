@@ -21,7 +21,23 @@ command = "trap '' TERM HUP; echo stubborn-ready; while :; do sleep 0.2; done"
 [[process]]
 name = "short"
 command = "exit 3"
+
+[[process]]
+name = "web"
+command = "exec python3 -u -m http.server 47123 --bind 127.0.0.1"
+depends_on = ["step"]
+ready = { http = "http://127.0.0.1:47123/" }
+watch = { paths = ["src"] }
+
+[[process]]
+name = "step"
+command = "sleep 0.5; echo step-done"
+ready = { exit = true }
+
+[log]
+log_dir = "logs"
 TOML
+mkdir "$dir/src"
 
 fail() {
     echo "失敗: $1" >&2
@@ -43,7 +59,8 @@ left() { ps -axo stat,args | grep -v '^Z' | grep -c 'sleep 7101\.5$' || true; }
 
 tmux -u new-session -d -s "$session" -x 100 -y 24 \
     "cd '$dir' && '$bin'; echo EXIT=\$?; sleep 30"
-expect "2/3 稼働中"
+expect "step の準備待ち"
+expect "3/5 稼働中"
 expect "日本語-42"
 expect "終了 3"
 [ "$(left)" = 2 ] || fail "子プロセスが起動していない"
@@ -52,10 +69,23 @@ tmux send-keys -t "$session" s
 expect "停止しました"
 [ "$(left)" = 0 ] || fail "停止した後に子プロセスが残っている"
 tmux send-keys -t "$session" r
-expect "2/3 稼働中"
+expect "3/5 稼働中"
+
+# ログの検索、CPU とポートの表示、ファイルの変更での再起動。
+tmux send-keys -t "$session" / 日本語 Enter
+expect "検索「日本語」"
+tmux send-keys -t "$session" C-p
+expect "コマンドパレット"
+tmux send-keys -t "$session" "web: ログ" Enter
+expect "準備完了"
+expect ":47123"
+echo changed >"$dir/src/a.txt"
+expect "ファイルが変わったため再起動します"
+expect ":47123"
+grep -q "step-done" "$dir/logs/step.log" || fail "ログがファイルに書かれていない"
 
 # stubborn は SIGTERM を無視するので、強制終了まで進む。
 tmux send-keys -t "$session" q
 expect "EXIT=0"
 [ "$(left)" = 0 ] || fail "終了した後に子プロセスが残っている"
-echo "ok: 画面の表示、停止、再起動、後始末"
+echo "ok: 起動順、画面の表示、停止、再起動、検索、監視、後始末"

@@ -1,0 +1,136 @@
+/// ファイルの変更の監視。プロセスごとに1つのタスクで行う。
+namespace devdeck
+
+/// 最後の変更からこれだけ待ち、続けて起きた変更を1回にまとめる。
+pub const SETTLE_NS: u64 = 300_000_000
+
+/// 止める合図を見に行く間隔。
+priv const WATCH_POLL_MS: u64 = 200
+
+/// 除外の決まりを調べる範囲。`.git` のあるフォルダか、なければ `base` から下を見る。
+pub fn ignore_root(base: str) -> str needs { std.sys.Fs } {
+    let at = base.clone()
+    for _ in 0u64..64 {
+        let here = try { std.sys.Fs.exists(std.path.join(at, ".git"))? } catch { std.sys.IoError { .. } => false }
+        if here { return at }
+        let up = std.path.parent(at) catch { std.NotFound { .. } => return base.clone() }
+        if up.is_empty() || up == at { return base.clone() }
+        at = up.clone()
+    }
+    base.clone()
+}
+
+/// `path` が `.git`、`node_modules`、`extra`、.gitignore のどれかで除外されるか。
+///
+/// .gitignore は `root` から `path` のあるフォルダまで、途中のものもすべて読む。
+pub fn is_excluded(root: str, path: str, extra: Vec<str>) -> bool needs { std.sys.Fs } {
+    let prefix = if root.ends_with("/") { root.clone() } else { "$root/" }
+    if !path.starts_with(prefix) { return false }
+    let rel = path[prefix.len()..path.len()].clone()
+    let ig = walk.Ignore.empty()
+    let rules = ".git\nnode_modules\n.devdeck\n"
+    for e in extra { rules.push(e); rules.push("\n") }
+    let parts = std.text.split(rel, "/")
+    let base = ""
+    for i in 0..parts.len() {
+        if walk.read_ignore_file_fs(std.path.join("$prefix$base", ".gitignore")) is .Ok { data } {
+            ig.add_bytes_tiered_raw(base, .UnderRoot, data.view_of(), .Gitignore)
+        }
+        if i == 0 { ig.add_tiered("", .UnderRoot, rules, .Ignore) }
+        let here = if base.is_empty() { parts[i].clone() } else { "$base/${parts[i]}" }
+        let kind = if i + 1 < parts.len() { walk.EntryKind.Dir } else { walk.EntryKind.File }
+        if ig.ignored(here, kind) { return true }
+        base = here
+    }
+    false
+}
+
+priv fn absolute(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.resolve(path)? }
+
+/// `paths` を監視し、変更がまとまるたびに `changed` を呼ぶ。`stop` が閉じられたら終わる。
+///
+/// 始められない場合と途中で続けられなくなった場合は `IoError`。
+@inline
+pub fn watch_paths(
+    paths: Vec<str>,
+    ignore: Vec<str>,
+    stop: std.sync.Channel<u8>,
+    changed: (Vec<str>) -> (),
+) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let rules: Vec<str> = [".git", "node_modules", ".devdeck"]
+    for i in ignore { rules.push(i.clone()) }
+    let w = watch.Watch.open(watch.Config { ignore: rules, coalesce_ms: 50, gitignore: true })?
+    defer watch.Watch.close(move w)
+    let root = ""
+    for p in paths {
+        let full = absolute(p)?
+        if root.is_empty() { root = ignore_root(full) }
+        if w.attach(full) is .None { fail std.sys.io(.NotFound, p) }
+    }
+    let batch: Vec<watch.Event> = []
+    let lost: Vec<watch.Overflow> = []
+    let hits: Vec<str> = []
+    let due: u64 = 0
+    while !stop.is_closed() {
+        let _ = w.next_batch(mut batch, WATCH_POLL_MS)?
+        let now = std.sys.Clock.now()
+        for e in batch {
+            if hits.len() < 1000 && !hits.contains(e.path) && !is_excluded(root, e.path, ignore) {
+                hits.push(e.path.clone())
+                due = now + SETTLE_NS
+            }
+        }
+        batch.clear()
+        // 取りこぼしたときは、何かが変わったものとして扱う。
+        if w.take_overflow(mut lost) > 0 {
+            lost.clear()
+            hits.push("")
+            due = now + SETTLE_NS
+        }
+        if due != 0 && now >= due {
+            due = 0
+            changed(hits)
+            hits.clear()
+        }
+    }
+}
+
+priv fn watch_one(
+    i: u64,
+    specs: Vec<ProcSpec>,
+    stop: std.sync.Channel<u8>,
+    cmds: std.sync.Channel<Cmd>,
+    kick: std.sys.Waker,
+    out: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } {
+    let spec = specs[i].watch ?? return
+    try {
+        watch_paths(spec.paths, spec.ignore, stop) { _ =>
+            let _ = cmds.send(.Reload(i))
+            kick.wake()
+        }?
+    } catch {
+        std.sys.IoError { kind, path, .. } => {
+            tell(out, waker, .Notice { proc: i, text: "ファイルを監視できません（$path: ${io_text(kind)}）。変更しても再起動しません" })
+        }
+    }
+}
+
+/// `watch` のあるプロセスをすべて監視する。`stop` が閉じられるまで戻らない。
+pub fn watch_files(
+    specs: Vec<ProcSpec>,
+    stop: std.sync.Channel<u8>,
+    cmds: std.sync.Channel<Cmd>,
+    kick: std.sys.Waker,
+    out: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+) needs { std.tasks.Tasks, std.os.Libc, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } {
+    scope {
+        let jobs: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for i in 0..specs.len() {
+            if specs[i].watch is .Some(_) { jobs.push(fork { watch_one(i, specs, stop, cmds, kick, out, waker) }) }
+        }
+        for j in move jobs { j.join_ok() }
+    }
+}

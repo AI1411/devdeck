@@ -1,0 +1,207 @@
+/// 1プロセス分の表示。ログの位置、検索、絞り込みを持つ。
+namespace devdeck
+
+/// ログの表示位置。`top` は表示の先頭で、`follow` の間は使わない。
+@derive(Copy)
+pub struct Pos {
+    pub top: u64 = 0,
+    pub follow: bool = true,
+}
+
+pub struct ProcView {
+    pub name: str,
+    pub command: str,
+    pub phase: Phase = .Stopped,
+    /// 起動を画面に反映した時刻。0 なら動いていない。
+    pub since_ns: u64 = 0,
+    pub log: LogBuf,
+    pub skip: u64 = 0,
+    /// 全部の行を表示しているときの位置。行番号で持つ。
+    pub all_at: Pos = Pos {},
+    /// 絞り込み中の位置。一致した行の何番目かで持つ。
+    pub hit_at: Pos = Pos {},
+    pub query: str = "",
+    pub filter: bool = false,
+    /// n と N の基準になる行。
+    pub cur: Option<u64> = .None,
+    /// 一致した行の番号。ログから消えた行は `hits_dropped` に数えて捨てる。
+    priv hits: std.VecDeque<u64>,
+    priv hits_dropped: u64 = 0,
+    /// ここまでの行を照合した。
+    priv scanned: u64 = 0,
+    /// プロセスグループと子孫の番号。
+    pub members: Vec<u32> = [],
+    pub usage: Option<Usage> = .None,
+    pub ports: Option<Vec<u16>> = .None,
+}
+
+pub fn ProcView.new(name: str, command: str) -> ProcView {
+    ProcView { name: name.clone(), command: command.clone(), log: LogBuf.new(), hits: std.VecDeque.new<u64>() }
+}
+
+/// すべて小文字なら、大文字と小文字を区別しない。
+priv fn folds(query: str) -> bool { std.text.ascii_lower_str(query) == query }
+
+/// `text` の中で `query` に一致する範囲。
+pub fn find_all(text: str, query: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if query.is_empty() { return out }
+    let hay = if folds(query) { std.text.ascii_lower_str(text) } else { text.clone() }
+    let at: u64 = 0
+    while at < hay.len() {
+        let found = hay[at..hay.len()].find(query) ?? std.u64.MAX
+        if found == std.u64.MAX { break }
+        out.push((at + found, at + found + query.len()))
+        at += found + query.len()
+    }
+    out
+}
+
+/// 新しく届いた行を照合する。
+pub fn ProcView.refresh_hits(mut p: ProcView) {
+    if p.query.is_empty() { return }
+    let first = p.log.first()
+    while p.hits.front() is .Some(n) && n < first {
+        let _ = p.hits.pop_front()
+        p.hits_dropped += 1
+    }
+    let end = p.log.complete_end()
+    for n in std.num.max<u64>(p.scanned, first)..end {
+        if !find_all(plain_text(p.log.line(n)), p.query).is_empty() { p.hits.push_back(n) }
+    }
+    p.scanned = std.num.max<u64>(p.scanned, end)
+}
+
+pub fn ProcView.set_query(mut p: ProcView, query: str) {
+    if p.query == query { return }
+    p.query = query.clone()
+    p.hits.clear()
+    p.hits_dropped = 0
+    p.scanned = 0
+    p.cur = .None
+    p.hit_at = Pos {}
+    if query.is_empty() { p.filter = false }
+    p.refresh_hits()
+}
+
+pub fn ProcView.hit_count(p: ProcView) -> u64 { p.hits.len() }
+
+/// 表示中の並びの、最初の番号。
+pub fn ProcView.first(p: ProcView) -> u64 { if p.filter { p.hits_dropped } else { p.log.first() } }
+
+/// 表示中の並びの、最後の次の番号。
+pub fn ProcView.end(p: ProcView) -> u64 { if p.filter { p.hits_dropped + p.hits.len() } else { p.log.end() } }
+
+/// 表示中の並びの `k` 番目が、ログの何行目か。
+pub fn ProcView.line_at(p: ProcView, k: u64) -> u64 {
+    if !p.filter { return k }
+    if k < p.hits_dropped { return 0 }
+    if p.hits.get(k - p.hits_dropped) is .Some(n) { n } else { p.log.end() }
+}
+
+pub fn ProcView.pos(p: ProcView) -> Pos { if p.filter { p.hit_at } else { p.all_at } }
+
+pub fn ProcView.set_pos(mut p: ProcView, at: Pos) { if p.filter { p.hit_at = at } else { p.all_at = at } }
+
+/// 末尾まで送ったときの先頭の位置。
+priv fn bottom(p: ProcView, rows: u64) -> u64 { std.num.max<u64>(p.first(), p.end().saturating_sub(rows)) }
+
+/// `rows` 行の表示の先頭。
+pub fn ProcView.top(p: ProcView, rows: u64) -> u64 {
+    let at = p.pos()
+    let low = bottom(p, rows)
+    if at.follow { return low }
+    std.num.clamp<u64>(at.top, p.first(), low)
+}
+
+/// `delta` 行動かす。末尾に着いたら追従に戻る。
+pub fn ProcView.scroll(mut p: ProcView, delta: i64, rows: u64) {
+    let at = p.top(rows)
+    let low = bottom(p, rows)
+    let to = if delta < 0 { at.saturating_sub(delta.unsigned_abs()) } else { at + delta.to_u64() }
+    to = std.num.clamp<u64>(to, p.first(), low)
+    p.set_pos(Pos { top: to, follow: to >= low && delta >= 0 })
+}
+
+/// 表示中の並びの `k` 番目が見えるように動かす。見えていれば動かさない。
+priv fn reveal(mut p: ProcView, k: u64, rows: u64) {
+    let at = p.top(rows)
+    if k >= at && k < at + rows { return }
+    let to = std.num.max<u64>(p.first(), k.saturating_sub(rows / 2))
+    p.set_pos(Pos { top: to, follow: false })
+}
+
+/// 次（`forward`）か前の一致へ移る。端まで行ったら反対側に戻る。
+pub fn ProcView.jump(mut p: ProcView, forward: bool, rows: u64) {
+    let n = p.hits.len()
+    if n == 0 { return }
+    let here = p.cur ?? (if forward { p.line_at(p.top(rows)).saturating_sub(1) } else { p.line_at(p.top(rows)) + rows })
+    let pick: Option<u64> = .None
+    for i in 0..n {
+        let line = p.hits.get(i) ?? 0
+        if forward && line > here { pick = .Some(i); break }
+        if !forward && line < here { pick = .Some(i) }
+    }
+    let i = pick ?? (if forward { 0 } else { n - 1 })
+    let line = p.hits.get(i) ?? 0
+    p.cur = .Some(line)
+    reveal(mut p, if p.filter { p.hits_dropped + i } else { line }, rows)
+}
+
+/// 入力中の検索語で、見えている範囲に近い最後の一致を選ぶ。
+pub fn ProcView.jump_near(mut p: ProcView, rows: u64) {
+    if p.hits.is_empty() { return }
+    p.cur = .Some(p.line_at(std.num.min<u64>(p.top(rows) + rows, p.end())))
+    p.jump(false, rows)
+}
+
+/// 絞り込みを切り替える。解除すると、絞り込む前の位置に戻る。
+pub fn ProcView.toggle_filter(mut p: ProcView) {
+    if p.query.is_empty() { return }
+    p.filter = !p.filter
+    if p.filter { p.hit_at = Pos {} }
+}
+
+pub fn ProcView.clear_log(mut p: ProcView) {
+    p.log.clear()
+    p.hits.clear()
+    p.hits_dropped = 0
+    p.scanned = p.log.first()
+    p.cur = .None
+    p.all_at = Pos {}
+    p.hit_at = Pos {}
+}
+
+/// 一致した範囲の見た目を変える。
+pub fn highlight(segs: Vec<Seg>, query: str, current: bool) -> Vec<Seg> {
+    let ranges = find_all(plain_text(segs), query)
+    if ranges.is_empty() { return segs.clone() }
+    let out: Vec<Seg> = []
+    let at: u64 = 0
+    let r: u64 = 0
+    for s in segs {
+        let from: u64 = 0
+        while from < s.text.len() {
+            while r < ranges.len() && ranges[r].1 <= at + from { r += 1 }
+            let hit = r < ranges.len() && ranges[r].0 <= at + from
+            let limit = if r >= ranges.len() { std.u64.MAX } else if hit { ranges[r].1 } else { ranges[r].0 }
+            let to = std.num.min<u64>(s.text.len(), limit - at)
+            let style = s.style
+            if hit { style.reverse = true; style.bold = current; style.underline = current }
+            out.push(Seg { text: s.text[from..to].clone(), style })
+            from = to
+        }
+        at += s.text.len()
+    }
+    out
+}
+
+/// 残っているログを、装飾を除いた文字にする。
+pub fn ProcView.log_text(p: ProcView) -> str {
+    let out = ""
+    for n in p.log.first()..p.log.end() {
+        out.push(plain_text(p.log.line(n)))
+        out.push("\n")
+    }
+    out
+}

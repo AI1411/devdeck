@@ -17,7 +17,7 @@ priv fn absorb(mut seen: Seen, move msg: Msg) {
         .Changed { phase, .. } => seen.phases.push(phase),
         .Notice { text, .. } => seen.log.push("[$text]\n"),
         .AllStopped => { seen.done = true }
-        .Select(_) => {}
+        _ => {}
     }
 }
 
@@ -41,7 +41,8 @@ priv fn with_deck(
     specs: Vec<ProcSpec>,
     mut seen: Seen,
     body: (std.sync.Channel<Cmd>, std.sync.Channel<Msg>, std.sys.Waker, mut Seen) -> (),
-) needs { std.tasks.Tasks, pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.ProcSys, terminal.TermWakeSys, terminal.TermWakeCtlSys } fails { std.sys.IoError } {
+    log_dir: Option<str> = .None,
+) needs { std.tasks.Tasks, pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.ProcSys, terminal.TermWakeSys, terminal.TermWakeCtlSys } fails { std.sys.IoError } {
     let wch = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wch)
     let ui = wch.waker()
@@ -53,15 +54,20 @@ priv fn with_deck(
     let _ = pollers.send(move poller)
     let cmds = std.sync.Channel.new<Cmd>(16)
     defer std.sync.Channel.release(move cmds)
+    let probes = std.sync.Channel.new<Probe>(0)
+    defer std.sync.Channel.release(move probes)
     let out = std.sync.Channel.new<Msg>(0)
     defer std.sync.Channel.release(move out)
     scope {
-        let t = fork { supervise(specs, cmds, out, ui, pollers, pty.WinSize.new(24, 80)) }
+        let t = fork { supervise(specs, cmds, out, ui, pollers, pty.WinSize.new(24, 80), probes, log_dir) }
+        let p = fork { probe_worker(probes, cmds, kick) }
         body(cmds, out, kick, mut seen)
         let _ = cmds.send(.Shutdown)
         kick.wake()
         assert pump(out, mut seen, "")
+        std.sync.Channel.close(probes)
         t.join_ok()
+        p.join_ok()
     }
 }
 
@@ -184,5 +190,117 @@ test "delivers all of a large output" {
         }?
         assert seen.log.contains("\n200000\r\nfinished")
         assert seen.log.contains("\n123456\r\n")
+    }
+}
+
+priv fn at(log: str, needle: str) -> u64 { log.find(needle) ?? std.u64.MAX }
+
+test "starts in dependency order and stops in reverse" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, pty.PtySys, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys } {
+        let seen = Seen {}
+        let api = ProcSpec { deps: [1], ..proc("trap 'sleep 0.3; echo api-by$((0))e; exit 0' TERM; echo api-u$((0))p; while :; do sleep 0.05; done") }
+        let db = ProcSpec { ready: .Log("db-r3ady"), ..proc("trap 'echo db-by$((0))e; exit 0' TERM; sleep 0.4; echo db-r$((3))ady; while :; do sleep 0.05; done") }
+        with_deck([api, db].to_vec(), mut seen) { _, out, _, mut seen => assert pump(out, mut seen, "api-u0p") }?
+        assert seen.phases[0] is .Waiting { on: 1 }
+        assert at(seen.log, "db-r3ady") < at(seen.log, "api-u0p")
+        assert at(seen.log, "api-by0e") < at(seen.log, "db-by0e")
+        assert at(seen.log, "db-by0e") != std.u64.MAX
+    }
+}
+
+test "runs a one-shot step before the next process" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, pty.PtySys, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys } {
+        let seen = Seen {}
+        let step = ProcSpec { ready: .Exit, ..proc("sleep 0.2; echo migrat$((0))ed") }
+        let api = ProcSpec { deps: [0], ..proc("echo api-u$((0))p; exec sleep 60") }
+        with_deck([step, api].to_vec(), mut seen) { _, out, _, mut seen => assert pump(out, mut seen, "api-u0p") }?
+        assert at(seen.log, "migrat0ed") < at(seen.log, "api-u0p")
+    }
+}
+
+test "does not start what depends on a process that never gets ready" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, pty.PtySys, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys } {
+        let seen = Seen {}
+        let slow = ProcSpec { name: "slow", ready: .Command("exit 1"), ready_timeout_ns: 700_000_000, ..proc("exec sleep 60") }
+        let api = ProcSpec { deps: [0], ..proc("echo api-u$((0))p") }
+        let dead = ProcSpec { name: "dead", ready: .Exit, ..proc("exit 4") }
+        let after = ProcSpec { deps: [2], ..proc("echo after-u$((0))p") }
+        with_deck([slow, api, dead, after].to_vec(), mut seen) { _, out, _, mut seen => assert pump(out, mut seen, "slow が時間内に") }?
+        assert seen.log.contains("dead が動いていない")
+        assert !seen.log.contains("api-u0p") && !seen.log.contains("after-u0p")
+    }
+}
+
+test "checks a port and an http path" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, pty.PtySys, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys } {
+        let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(fd) catch { std.sys.IoError { .. } => 0 }
+        let open = port_open(port)
+        std.sys.Net.close(move fd)?
+        assert port != 0 && open
+        assert !port_open(port)
+        assert !http_ok("localhost", port, "/")
+    }
+    assert (http_status("HTTP/1.1 204 No Content\r\n") ?? 0) == 204
+    assert http_status("HTTP/1.1 2") is .None
+    assert http_status("SSH-2.0-OpenSSH_9.6") is .None
+}
+
+test "restarts after a failure and a manual stop cancels it" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, pty.PtySys, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys } {
+        let seen = Seen {}
+        with_deck([ProcSpec { restart: .OnFailure, ..proc("echo ru$((1))n; exit 3") }].to_vec(), mut seen) { cmds, out, kick, mut seen =>
+            assert pump(out, mut seen, "（2 回目）")
+            assert std.text.split(seen.log, "ru1n").len() == 3
+            let _ = cmds.send(.Stop(0))
+            kick.wake()
+            assert pump(out, mut seen, "取り消しました")
+        }?
+        assert seen.phases[seen.phases.len() - 1] == .Stopped
+    }
+    let waits: Vec<u64> = []
+    for n in 1u32..8 { waits.push(retry_delay_secs(n)) }
+    assert waits == [1u64, 2, 4, 8, 16, 30, 30].to_vec()
+}
+
+test "does not restart after a clean exit unless asked to" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, pty.PtySys, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys } {
+        let seen = Seen {}
+        with_deck([ProcSpec { restart: .OnFailure, ..proc("true") }, ProcSpec { restart: .Always, ..proc("exit 0") }].to_vec(), mut seen) { _, out, _, mut seen =>
+            assert pump(out, mut seen, "（1 回目）")
+            let _ = pump_for(out, mut seen, 300_000_000)
+        }?
+        assert std.text.split(seen.log, "回目").len() == 2
+    }
+}
+
+/// 決まった時間だけ受け取る。
+priv fn pump_for(ch: std.sync.Channel<Msg>, mut seen: Seen, ns: u64) {
+    let left = ns / 25_000_000
+    while left > 0 {
+        match ch.recv_timeout(25_000_000) {
+            .Ok(m) => absorb(mut seen, move m),
+            .Err(_) => { left -= 1 }
+        }
+    }
+}
+
+test "a changed file restarts once, but not a process stopped by hand" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, pty.PtySys, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys } {
+        let seen = Seen {}
+        with_deck([proc("trap 'sleep 0.3; exit 0' TERM; echo u$((0))p; while :; do sleep 0.05; done")].to_vec(), mut seen) { cmds, out, kick, mut seen =>
+            assert pump(out, mut seen, "u0p")
+            for _ in 0u64..3 { let _ = cmds.send(.Reload(0)); kick.wake(); pump_for(out, mut seen, 30_000_000) }
+            pump_for(out, mut seen, 900_000_000)
+            assert std.text.split(seen.log, "u0p").len() == 3
+            let _ = cmds.send(.Stop(0))
+            kick.wake()
+            pump_for(out, mut seen, 600_000_000)
+            let _ = cmds.send(.Reload(0))
+            kick.wake()
+            pump_for(out, mut seen, 300_000_000)
+        }?
+        assert std.text.split(seen.log, "u0p").len() == 3
+        assert seen.phases[seen.phases.len() - 1] == .Stopped
     }
 }

@@ -1,0 +1,38 @@
+/// コマンドパレット。操作名とプロセス名をあいまい検索する。
+namespace devdeck
+
+/// パレットの1行。`proc` があれば、そのプロセスを選んでから操作する。
+pub struct Choice {
+    pub act: Act,
+    pub proc: Option<u64>,
+    pub title: str,
+    pub keys: str,
+}
+
+pub struct Palette {
+    pub input: tui.TextInputState,
+    pub all: Vec<Choice>,
+    /// 検索語に合うもの。`all` の番号。
+    pub found: Vec<u64>,
+    pub at: u64 = 0,
+}
+
+pub fn Palette.new(move all: Vec<Choice>) -> Palette {
+    let p = Palette { input: tui.TextInputState.single_line(), all: move all, found: [] }
+    p.filter()
+    p
+}
+
+pub fn Palette.filter(mut p: Palette) {
+    let specs: Vec<tui.CommandSpec> = []
+    for i in 0..p.all.len() {
+        specs.push(tui.CommandSpec { id: i.to_u32(), title: p.all[i].title.clone(), hint: "", shortcut: p.all[i].keys.clone(), group: "" })
+    }
+    tui.filter_commands(specs, p.input.text(), mut p.found)
+    p.at = 0
+}
+
+pub fn Palette.move_by(mut p: Palette, down: bool) {
+    let n = p.found.len()
+    if n > 0 { p.at = if down { (p.at + 1) % n } else { (p.at + n - 1) % n } }
+}

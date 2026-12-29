@@ -30,12 +30,13 @@ test "shows every state with a mark and words" {
     let t = tui.TestApp.new<Msg>(80, 24)
     t.draw { mut v => a.draw(mut v) }
     assert t.contains("2/6 稼働中")
+    // 1プロセスに2行使う。
     assert t.row(1).contains("● proc0")
-    assert t.row(2).contains("停止中")
-    assert t.row(3).contains("終了 3")
-    assert t.row(4).contains("SIG 11")
-    assert t.row(5).contains("起動失敗")
-    assert t.row(6).contains("○ proc5")
+    assert t.row(3).contains("停止中")
+    assert t.row(5).contains("終了 3")
+    assert t.row(7).contains("SIG 11")
+    assert t.row(9).contains("起動失敗")
+    assert t.row(11).contains("○ proc5")
 }
 
 test "switches logs and keeps the scroll position of each process" {
@@ -47,7 +48,7 @@ test "switches logs and keeps the scroll position of each process" {
     let t = tui.TestApp.new<Msg>(80, 24)
     t.draw { mut v => a.draw(mut v) }
     assert t.contains("first 99")
-    let _ = a.on_event(key(terminal.KEY_PAGE_UP), cmds)
+    let _ = a.on_event(key(terminal.KEY_PAGE_UP), b"", cmds)
     t.draw { mut v => a.draw(mut v) }
     assert !t.contains("first 99")
     assert t.contains("Gで最新へ")
@@ -56,12 +57,12 @@ test "switches logs and keeps the scroll position of each process" {
     feed(mut a, 0, "later\n")
     t.draw { mut v => a.draw(mut v) }
     assert t.row(5) == before
-    let _ = a.on_event(key('j'), cmds)
+    let _ = a.on_event(key('j'), b"", cmds)
     t.draw { mut v => a.draw(mut v) }
     assert t.contains("second")
     assert !t.contains("first")
-    let _ = a.on_event(key('k'), cmds)
-    let _ = a.on_event(key('G'), cmds)
+    let _ = a.on_event(key('k'), b"", cmds)
+    let _ = a.on_event(key('G'), b"", cmds)
     t.draw { mut v => a.draw(mut v) }
     assert t.contains("later")
     assert sent(cmds).is_empty()
@@ -72,23 +73,23 @@ test "scrolling back to the end follows new lines again" {
     for i in 0u64..50 { feed(mut a, 0, "line $i\n") }
     a.log_rows = 10
     a.scroll(-5)
-    assert !a.procs[0].follow
+    assert !a.procs[0].pos().follow
     a.scroll(5)
-    assert a.procs[0].follow
+    assert a.procs[0].pos().follow
 }
 
 test "keys send the matching commands" {
     let a = sample_app(2)
     let cmds = std.sync.Channel.new<Cmd>(0)
     defer std.sync.Channel.release(move cmds)
-    let _ = a.on_event(key('s'), cmds)
+    let _ = a.on_event(key('s'), b"", cmds)
     let _ = a.apply(.Changed { proc: 0, phase: .Running { pid: 1 } })
-    let _ = a.on_event(key('s'), cmds)
-    let _ = a.on_event(key('r'), cmds)
-    let _ = a.on_event(key('X'), cmds)
-    assert sent(cmds) == [Cmd.Start(0), Cmd.Stop(0), Cmd.Restart(0), Cmd.Stop(0), Cmd.Stop(1)].to_vec()
-    let _ = a.on_event(key('q'), cmds)
-    let _ = a.on_event(key('c', terminal.MOD_CTRL), cmds)
+    let _ = a.on_event(key('s'), b"", cmds)
+    let _ = a.on_event(key('r'), b"", cmds)
+    let _ = a.on_event(key('X'), b"", cmds)
+    assert sent(cmds) == [Cmd.Start(0), Cmd.Stop(0), Cmd.Restart(0), Cmd.StopAll].to_vec()
+    let _ = a.on_event(key('q'), b"", cmds)
+    let _ = a.on_event(key('c', terminal.MOD_CTRL), b"", cmds)
     assert sent(cmds) == [Cmd.Shutdown, Cmd.Kill].to_vec()
     assert a.apply(.AllStopped) == tui.Action.Quit
 }
@@ -97,12 +98,12 @@ test "help opens and any key closes it without acting" {
     let a = sample_app(1)
     let cmds = std.sync.Channel.new<Cmd>(0)
     defer std.sync.Channel.release(move cmds)
-    let _ = a.on_event(key('?'), cmds)
+    let _ = a.on_event(key('?'), b"", cmds)
     let t = tui.TestApp.new<Msg>(80, 24)
     t.draw { mut v => a.draw(mut v) }
-    assert t.contains("すべて止めて終わる")
-    let _ = a.on_event(key('s'), cmds)
-    assert !a.help
+    assert t.contains("すべて止めて終了")
+    let _ = a.on_event(key('s'), b"", cmds)
+    assert a.mode == Mode.Normal
     assert sent(cmds).is_empty()
 }
 
@@ -118,6 +119,133 @@ test "fits small screens and long lists" {
     assert t.contains("proc39")
     t.resize(1, 1)
     let _ = t.draw { mut v => a.draw(mut v) }
+}
+
+test "shows what a waiting process waits for" {
+    let a = sample_app(3)
+    let _ = a.apply(.Changed { proc: 0, phase: .Starting { pid: 5 } })
+    let _ = a.apply(.Changed { proc: 1, phase: .Waiting { on: 0 } })
+    let _ = a.apply(.Changed { proc: 2, phase: .Retrying { at_ns: 1_500_000_000 } })
+    let t = tui.TestApp.new<Msg>(80, 24)
+    t.draw { mut v => a.draw(mut v) }
+    assert t.row(1).contains("準備中")
+    assert t.row(4).contains("proc0 の準備待ち")
+    assert t.row(5).contains("再起動 ")
+}
+
+priv fn type_text(mut a: App, text: str, cmds: std.sync.Channel<Cmd>) {
+    for c in text.chars() { let _ = a.on_event(key(c), b"", cmds) }
+}
+
+test "search moves between hits and the filter keeps the old position" {
+    let a = sample_app(2)
+    for i in 0u64..200 { feed(mut a, 0, "line $i ${if i % 50 == 0 { "\x1b[31mエラー\x1b[0m Boom" } else { "ok" }}\n") }
+    let cmds = std.sync.Channel.new<Cmd>(0)
+    defer std.sync.Channel.release(move cmds)
+    let t = tui.TestApp.new<Msg>(80, 24)
+    t.draw { mut v => a.draw(mut v) }
+    let _ = a.on_event(key('/'), b"", cmds)
+    type_text(mut a, "エラー", cmds)
+    let _ = a.on_event(key(terminal.KEY_ENTER), b"", cmds)
+    assert a.procs[0].hit_count() == 4
+    t.draw { mut v => a.draw(mut v) }
+    assert t.contains("line 150 エラー")
+    let _ = a.on_event(key('N'), b"", cmds)
+    t.draw { mut v => a.draw(mut v) }
+    assert t.contains("line 100 エラー") && !t.contains("line 150 ")
+    let _ = a.on_event(key('n'), b"", cmds)
+    assert (a.procs[0].cur ?? 0) == 150
+    let before = a.procs[0].top(a.log_rows)
+    let _ = a.on_event(key('f'), b"", cmds)
+    feed(mut a, 0, "line 200 エラー\nline 201 ok\n")
+    t.draw { mut v => a.draw(mut v) }
+    assert t.contains("line 0 エラー") && t.contains("line 200 エラー") && !t.contains("line 201")
+    let _ = a.on_event(key('f'), b"", cmds)
+    assert a.procs[0].top(a.log_rows) == before
+    // 検索語はプロセスごとに持つ。
+    assert a.procs[1].query.is_empty()
+    let _ = a.on_event(key(terminal.KEY_ESCAPE), b"", cmds)
+    assert a.procs[0].query.is_empty()
+    assert sent(cmds).is_empty()
+}
+
+test "lower case queries ignore case and escape restores the old query" {
+    assert find_all("Boom boom BOOM", "boom").len() == 3
+    assert find_all("Boom boom BOOM", "Boom").len() == 1
+    let a = sample_app(1)
+    feed(mut a, 0, "Boom\n")
+    a.procs[0].set_query("boom")
+    let cmds = std.sync.Channel.new<Cmd>(0)
+    defer std.sync.Channel.release(move cmds)
+    let _ = a.on_event(key('/'), b"", cmds)
+    type_text(mut a, "xyz", cmds)
+    assert a.procs[0].hit_count() == 0
+    let _ = a.on_event(key(terminal.KEY_ESCAPE), b"", cmds)
+    assert a.procs[0].query == "boom" && a.procs[0].hit_count() == 1
+}
+
+test "highlight keeps the text and splits colors at the hit" {
+    let line = [Seg { text: "ab日", style: tui.Style.plain() }, Seg { text: "本cd", style: tui.Style.plain() }].to_vec()
+    let got = highlight(line, "日本", false)
+    assert plain_text(got) == "ab日本cd"
+    assert got.len() == 4
+    assert !got[0].style.reverse && got[1].style.reverse && got[2].style.reverse && !got[3].style.reverse
+}
+
+test "hits survive dropping old lines" {
+    let p = ProcView.new("p", "c")
+    p.set_query("x")
+    for i in 0u64..LOG_MAX_LINES + 100 { p.log.push(std.bytes.of_str("x $i\n")); p.refresh_hits() }
+    assert p.hit_count() == LOG_MAX_LINES
+    p.toggle_filter()
+    assert p.line_at(p.first()) == p.log.first()
+    p.clear_log()
+    assert p.hit_count() == 0
+    p.log.push(b"x again\n")
+    p.refresh_hits()
+    assert p.hit_count() == 1
+}
+
+test "palette finds an action and a process" {
+    let a = sample_app(3)
+    let _ = a.apply(.Changed { proc: 1, phase: .Running { pid: 1 } })
+    let cmds = std.sync.Channel.new<Cmd>(0)
+    defer std.sync.Channel.release(move cmds)
+    let _ = a.on_event(key('p', terminal.MOD_CTRL), b"", cmds)
+    let t = tui.TestApp.new<Msg>(80, 24)
+    t.draw { mut v => a.draw(mut v) }
+    assert t.contains("コマンドパレット") && t.contains("proc1: 停止") && t.contains("proc0: 起動")
+    // 検索語がないので、絞り込みは出ない。
+    for c in a.palette.all { assert c.act != Act.Filter && c.act != Act.NextHit }
+    type_text(mut a, "proc1停止", cmds)
+    let _ = a.on_event(key(terminal.KEY_ENTER), b"", cmds)
+    assert sent(cmds) == [Cmd.Stop(1)].to_vec()
+    assert a.selected == 1 && a.mode == Mode.Normal
+    let _ = a.on_event(key('p', terminal.MOD_CTRL), b"", cmds)
+    let _ = a.on_event(key(terminal.KEY_ESCAPE), b"", cmds)
+    assert a.mode == Mode.Normal && sent(cmds).is_empty()
+}
+
+test "every key belongs to one action" {
+    let defs = act_defs()
+    for i in 0..defs.len() {
+        for j in i + 1..defs.len() {
+            for c in defs[i].chords { for d in defs[j].chords { assert c.code != d.code || c.mods != d.mods } }
+        }
+    }
+}
+
+test "sums usage and ports over the children" {
+    let a = sample_app(2)
+    let _ = a.apply(.Changed { proc: 0, phase: .Running { pid: 100 } })
+    let _ = a.apply(.Changed { proc: 1, phase: .Running { pid: 900 } })
+    let _ = a.apply(.Table(.Some(parse_ps("100 1 100 1.5 1024\n101 100 100 2.0 2048\n102 101 102 0.5 1024\n7 1 7 50.0 9999\n"))))
+    let _ = a.apply(.Ports(.Some(parse_lsof("p102\nf3\nn*:8080\nf4\nn[::1]:8080\np7\nf1\nn127.0.0.1:22\n"))))
+    assert usage_text(a.procs[0]) == "4.0% 4M :8080"
+    assert usage_text(a.procs[1]) == "-% - :-"
+    let _ = a.apply(.Table(.None))
+    let _ = a.apply(.Ports(.None))
+    assert usage_text(a.procs[0]) == "-% - :-"
 }
 
 test "formats uptime" {

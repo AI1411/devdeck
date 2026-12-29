@@ -1,0 +1,103 @@
+/// 準備完了の確認。相手の返事を待つので、裏側のタスクとは別のタスクで行う。
+namespace devdeck
+
+priv const CONNECT_TIMEOUT_NS: u64 = 1_000_000_000
+priv const HTTP_TIMEOUT_NS: u64 = 2_000_000_000
+priv const COMMAND_TIMEOUT_NS: u64 = 5_000_000_000
+
+/// 1回分の確認。`gen` は起動のたびに変わる番号で、古い起動への返事を見分けるために使う。
+pub struct Probe {
+    pub proc: u64,
+    pub gen: u64,
+    pub ready: Ready,
+    pub cwd: str,
+    pub env: Vec<EnvVar>,
+}
+
+/// 順に試すアドレス。
+pub fn loopback_addrs(host: str, port: u16) -> Vec<std.sys.SocketAddr> {
+    let v4 = std.sys.SocketAddr.localhost(port)
+    let v6 = std.sys.SocketAddr.localhost_v6(port)
+    match host {
+        "127.0.0.1" => [v4],
+        "[::1]" => [v6],
+        _ => [v4, v6],
+    }
+}
+
+priv fn timespec(ns: u64) -> std.os.Timespec {
+    std.os.Timespec { sec: (ns / 1_000_000_000).to_i64(), nsec: (ns % 1_000_000_000).to_i64() }
+}
+
+priv fn port_open(port: u16) -> bool needs { std.sys.Net } {
+    for addr in loopback_addrs("localhost", port) {
+        let ok = try {
+            let fd = std.sys.Net.connect(addr, .Some(timespec(CONNECT_TIMEOUT_NS)))?
+            std.sys.Net.close_quiet(move fd)
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if ok { return true }
+    }
+    false
+}
+
+/// `HTTP/1.1 200 OK` の数字を読む。まだ届いていなければ `.None`。
+pub fn http_status(head: str) -> Option<u64> {
+    if head.len() < 13 || !head.starts_with("HTTP/1.") { return .None }
+    let digits = head[9..12]
+    try { .Some(std.num.parse_u64(digits)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+priv fn http_ok(host: str, port: u16, path: str) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let until = std.sys.Clock.now() + HTTP_TIMEOUT_NS
+    for addr in loopback_addrs(host, port) {
+        let status: Option<u64> = try {
+            let fd = std.sys.Net.connect(addr, .Some(timespec(CONNECT_TIMEOUT_NS)))?
+            defer std.sys.Net.close_quiet(move fd)
+            std.sys.Net.send(fd, "GET $path HTTP/1.1\r\nHost: $host:$port\r\nUser-Agent: devdeck\r\nAccept: */*\r\nConnection: close\r\n\r\n")?
+            std.sys.Net.set_nonblocking(fd, true)?
+            let got = std.bytes.Bytes.new()
+            let status: Option<u64> = .None
+            while status is .None && std.sys.Clock.now() < until {
+                let n: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut got, 256)?) } catch {
+                    std.sys.IoError { kind, .. } => if kind is .WouldBlock { .None } else { .Some(0) },
+                }
+                match n {
+                    .Some(0) => break,
+                    .Some(_) => { status = http_status(std.text.from_utf8_lossy(got.view_of())) }
+                    .None => std.sys.Clock.sleep(std.time.millis(20)),
+                }
+            }
+            status
+        } catch { std.sys.IoError { .. } => .None }
+        if status is .Some(code) { return code >= 200 && code < 300 }
+    }
+    false
+}
+
+priv fn command_ok(p: Probe, command: str, probes: std.sync.Channel<Probe>) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.Command { args: env_args(p.env, command), cwd: p.cwd.clone(), ..std.sys.command("/usr/bin/env") }
+    // 終了を頼まれたら待たずにやめる。
+    let got = run_text(cmd, COMMAND_TIMEOUT_NS) { probes.is_closed() }
+    if got is .Some(o) { exit_ok(o) } else { false }
+}
+
+/// 確認を1件ずつ行い、結果を `cmds` に返す。`probes` が閉じられたら終わる。
+pub fn probe_worker(
+    probes: std.sync.Channel<Probe>,
+    cmds: std.sync.Channel<Cmd>,
+    kick: std.sys.Waker,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Process } {
+    while true {
+        let p = probes.recv() catch { std.sync.ChannelClosed { .. } => return }
+        if probes.is_closed() { return }
+        let ok = match p.ready {
+            .Port(port) => port_open(port),
+            .Http { host, port, path } => http_ok(host, port, path),
+            .Command(command) => command_ok(p, command, probes),
+            _ => true,
+        }
+        let _ = cmds.send(.Probed { proc: p.proc, gen: p.gen, ok })
+        kick.wake()
+    }
+}

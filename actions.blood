@@ -1,0 +1,82 @@
+/// 操作の一覧。キー、`?` の説明、コマンドパレットのすべてがこの表を使う。
+namespace devdeck
+
+@derive(Copy, Eq, Show)
+pub enum Act {
+    Down,
+    Up,
+    Toggle,
+    Restart,
+    StartAll,
+    StopAll,
+    RestartAll,
+    PageUp,
+    PageDown,
+    Top,
+    Bottom,
+    Left,
+    Right,
+    Search,
+    NextHit,
+    PrevHit,
+    Filter,
+    Unsearch,
+    Save,
+    Clear,
+    Palette,
+    Help,
+    Quit,
+}
+
+@derive(Copy)
+pub struct Chord { pub code: u32, pub mods: u8 = 0 }
+
+pub struct ActDef {
+    pub act: Act,
+    /// `?` とパレットに出すキーの表記。
+    pub keys: str,
+    pub title: str,
+    pub chords: Vec<Chord>,
+}
+
+priv fn k(code: u32) -> Chord { Chord { code } }
+priv fn ctrl(code: u32) -> Chord { Chord { code, mods: terminal.MOD_CTRL } }
+
+priv fn def(act: Act, keys: str, title: str, chords: [Chord]) -> ActDef {
+    ActDef { act, keys: keys.clone(), title: title.clone(), chords: chords.to_vec() }
+}
+
+pub fn act_defs() -> Vec<ActDef> {
+    [
+        def(.Down, "j ↓", "次のプロセス", [k('j'), k(terminal.KEY_DOWN)]),
+        def(.Up, "k ↑", "前のプロセス", [k('k'), k(terminal.KEY_UP)]),
+        def(.Toggle, "s", "起動 / 停止", [k('s')]),
+        def(.Restart, "r", "再起動", [k('r')]),
+        def(.StartAll, "S", "すべて起動", [k('S')]),
+        def(.StopAll, "X", "すべて停止", [k('X')]),
+        def(.RestartAll, "R", "すべて再起動", [k('R')]),
+        def(.Search, "/", "ログを検索", [k('/')]),
+        def(.NextHit, "n", "次の一致", [k('n')]),
+        def(.PrevHit, "N", "前の一致", [k('N')]),
+        def(.Filter, "f", "一致した行だけ表示/解除", [k('f')]),
+        def(.Unsearch, "Esc", "検索をやめる", [k(terminal.KEY_ESCAPE)]),
+        def(.Save, "w", "ログをファイルに保存", [k('w')]),
+        def(.Clear, "c", "ログを消す", [k('c')]),
+        def(.PageUp, "PgUp ^u", "ログを前へ送る", [k(terminal.KEY_PAGE_UP), ctrl('u')]),
+        def(.PageDown, "PgDn ^d", "ログを後へ送る", [k(terminal.KEY_PAGE_DOWN), ctrl('d')]),
+        def(.Top, "g", "ログの先頭", [k('g'), k(terminal.KEY_HOME)]),
+        def(.Bottom, "G", "ログの最新", [k('G'), k(terminal.KEY_END)]),
+        def(.Left, "h ←", "ログを左へ送る", [k('h'), k(terminal.KEY_LEFT)]),
+        def(.Right, "l →", "ログを右へ送る", [k('l'), k(terminal.KEY_RIGHT)]),
+        def(.Palette, "^p", "コマンドパレット", [ctrl('p')]),
+        def(.Help, "?", "キー操作の一覧", [k('?')]),
+        def(.Quit, "q ^c", "すべて止めて終了（2回で強制）", [k('q'), ctrl('c')]),
+    ]
+}
+
+pub fn act_for(defs: Vec<ActDef>, ev: terminal.Event) -> Option<Act> {
+    for d in defs {
+        for c in d.chords { if tui.matches_chord(tui.chord(c.code, c.mods), ev) { return .Some(d.act) } }
+    }
+    .None
+}

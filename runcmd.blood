@@ -1,0 +1,35 @@
+/// 結果を文字で受け取る短いコマンドの実行。
+namespace devdeck
+
+/// `sh -c command` を設定の環境変数付きで動かすための引数。`/usr/bin/env` に渡す。
+pub fn env_args(env: Vec<EnvVar>, command: str) -> Vec<str> {
+    let args: Vec<str> = []
+    for e in env { args.push("${e.key}=${e.value}") }
+    args.push("/bin/sh")
+    args.push("-c")
+    args.push(command.clone())
+    args
+}
+
+/// `cmd` を動かす。時間切れと、`stop` が true になったときは、プロセスグループごと終わらせて `.None` を返す。
+/// 起動できなかった場合も `.None`。
+pub fn run_text(
+    cmd: std.sys.Command,
+    timeout_ns: u64,
+    stop: || -> bool,
+) -> Option<std.sys.Output> needs { std.sys.Process, std.sys.Clock } {
+    let options = std.sys.SpawnOptions { stdin: .Null, ..std.sys.SpawnOptions.piped() }
+    let until = std.sys.Clock.now() + timeout_ns
+    try {
+        let child = std.sys.spawn_io(cmd, options)?
+        let done = false
+        let failed = false
+        while !done && !failed && std.sys.Clock.now() < until && !stop() {
+            let status = child.wait_within(100_000_000) catch { std.sys.IoError { .. } => { failed = true; .None } }
+            done = status is .Some(_)
+        }
+        if done { .Some(std.sys.IoChild.close(move child)?) } else { std.sys.IoChild.abort(move child); .None }
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+pub fn exit_ok(o: std.sys.Output) -> bool { o.status is .Code { code } && code == 0 }

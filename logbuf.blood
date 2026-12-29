@@ -59,6 +59,28 @@ pub fn LogBuf.new() -> LogBuf {
 
 priv fn has_open_line(b: LogBuf) -> bool { b.segs.len() > 0 || b.pending.len() > 0 }
 
+/// 改行まで届いた最後の行の次の番号。
+pub fn LogBuf.complete_end(b: LogBuf) -> u64 { b.dropped + b.lines.len() }
+
+pub fn plain_text(segs: Vec<Seg>) -> str {
+    let out = ""
+    for s in segs { out.push(s.text) }
+    out
+}
+
+/// 改行まで届いた行を、装飾を除いて取り出す。取り出した行は残らない。
+pub fn LogBuf.take_lines(mut b: LogBuf) -> Vec<str> {
+    let out: Vec<str> = []
+    while b.lines.pop_front() is .Some(l) {
+        out.push(plain_text(l))
+        b.dropped += 1
+    }
+    out
+}
+
+/// 改行前の書きかけの行。装飾は除く。
+pub fn LogBuf.open_line(b: LogBuf) -> str { plain_text(b.line(b.complete_end())) }
+
 /// 残っている最初の行の番号。
 pub fn LogBuf.first(b: LogBuf) -> u64 { b.dropped }
 
@@ -67,7 +89,7 @@ pub fn LogBuf.end(b: LogBuf) -> u64 {
     b.dropped + b.lines.len() + (if has_open_line(b) { 1 } else { 0 })
 }
 
-priv fn clean_text(raw: [u8]) -> str {
+pub fn clean_text(raw: [u8]) -> str {
     let s = std.text.from_utf8_lossy(raw)
     if terminal.has_term_hazard(s) { terminal.sanitize(s) } else { s }
 }
