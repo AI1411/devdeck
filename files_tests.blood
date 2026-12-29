@@ -62,24 +62,35 @@ test "exclusions follow gitignore at every level" {
     }
 }
 
+priv fn join_lines(files: Vec<str>) -> str {
+    let out = ""
+    for f in files { out.push(f); out.push("\n") }
+    out
+}
+
+/// 届いた変更。`ns` の間に何も届かなければ空。
+priv fn next_hits(hits: std.sync.Channel<str>, ns: u64) -> str {
+    match hits.recv_timeout(ns) { .Ok(s) => s, .Err(_) => "" }
+}
+
 test "several saves become one notice and excluded files none" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
         in_temp("watch") { dir =>
             put_file("$dir/src/a.txt", "1")?
             let stop = std.sync.Channel.new<u8>(0)
             defer std.sync.Channel.release(move stop)
-            let hits = std.sync.Channel.new<u64>(0)
+            let hits = std.sync.Channel.new<str>(0)
             defer std.sync.Channel.release(move hits)
             let paths: Vec<str> = ["$dir/src"]
             let none: Vec<str> = []
             scope {
                 let t = fork {
-                    let _ = try { watch_paths(paths, none, stop) { files => let _ = hits.send(files.len()) }?; true } catch { std.sys.IoError { .. } => false }
+                    let _ = try { watch_paths(paths, none, stop) { files => let _ = hits.send(join_lines(files)) }?; true } catch { std.sys.IoError { .. } => false }
                 }
                 // 監視が始まるのを待つ。何も変えていないので、何も届かない。
-                let early = hits.recv_timeout(500_000_000) is .Ok(_)
+                let early = next_hits(hits, 500_000_000)
                 let wrote = try { put_file("$dir/src/node_modules/x.js", "1")?; true } catch { std.sys.IoError { .. } => false }
-                early = early || hits.recv_timeout(700_000_000) is .Ok(_)
+                early.push(next_hits(hits, 700_000_000))
                 for i in 0u64..5 {
                     wrote = wrote && try {
                         put_file("$dir/src/a.txt", "$i")?
@@ -87,13 +98,14 @@ test "several saves become one notice and excluded files none" {
                         true
                     } catch { std.sys.IoError { .. } => false }
                 }
-                let got = hits.recv_timeout(5_000_000_000)
-                let extra = hits.recv_timeout(600_000_000) is .Ok(_)
+                let got = next_hits(hits, 5_000_000_000)
+                let extra = next_hits(hits, 600_000_000)
                 std.sync.Channel.close(stop)
                 t.join_ok()
-                assert wrote && !early
-                assert got is .Ok(n) && n >= 2
-                assert !extra
+                assert wrote
+                assert early == ""
+                assert got.contains("/src/a.txt") && got.contains("/src/new/b4.txt")
+                assert extra == ""
             }
         }?
     }
