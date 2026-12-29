@@ -1,0 +1,311 @@
+/// アプリが壊れる Webhook の、短い並びを探す。
+///
+/// 並びは `std.Tape` から作る。壊れる並びが見つかったら、標準の `ShrinkCursor` が
+/// より短く単純な並びを出し、まだ壊れるものだけを残していく。
+namespace devdeck
+
+/// 使う Webhook の数。選んだものと、その前に届いたもの。
+pub const BREAK_POOL: u64 = 6
+/// 1つの並びの長さの上限。
+pub const BREAK_LEN: u64 = 8
+/// 試す並びの数の上限。
+pub const BREAK_TRIES: u64 = 200
+pub const BREAK_NS: u64 = 300_000_000_000
+/// 壊れる並びを探すのに使う数。残りは短くするのに使う。
+priv const BREAK_SEARCH: u64 = 80
+/// 最後に確かめる回数。
+pub const BREAK_AGAIN: u64 = 3
+/// `reset` と `check` の制限時間。
+priv const BREAK_CMD_NS: u64 = 60_000_000_000
+/// アプリが立ち上がるのを待つ時間。
+priv const BREAK_UP_NS: u64 = 15_000_000_000
+
+/// 前の Webhook との間。先頭のものほど単純とみなす。
+@derive(Copy, Eq, Show, std.Json)
+pub enum Gap { After, Together, Later }
+
+@derive(Copy, Eq, Show)
+pub struct BreakStep { pub hook: u64, pub gap: Gap }
+
+@derive(Eq, Show, std.Json)
+pub struct BreakLine { pub id: str, pub text: str, pub gap: Gap }
+
+@derive(std.Json)
+pub enum BreakEnd {
+    /// `why` は壊れたとみなした理由。`again` は、最後に確かめた `BREAK_AGAIN` 回のうち壊れた数。
+    Found { steps: Vec<BreakLine>, why: str, first_len: u64, again: u64 },
+    Clean,
+    Stopped(str),
+}
+
+@derive(std.Json)
+pub enum BreakMsg {
+    Begin,
+    /// `best` は、見つかっている壊れる並びの長さ。
+    Tried { tries: u64, best: Option<u64> },
+    End { tries: u64, end: BreakEnd },
+}
+
+/// 裏側のタスクへの指示。
+pub enum HookCmd {
+    Replay(str),
+    /// 選んだ Webhook から始める。
+    Break(str),
+    StopBreak,
+}
+
+/// 並びを1つ作る。`pool` は使える Webhook の数。
+pub fn draw_steps(mut t: std.Tape, pool: u64) -> Vec<BreakStep> {
+    let out: Vec<BreakStep> = []
+    let slot = t.at
+    for _ in 0..t.pick(BREAK_LEN + 1) {
+        let start = t.at
+        let hook = t.pick(pool)
+        let gap = match t.pick(3) { 1 => Gap.Together, 2 => Gap.Later, _ => Gap.After }
+        // 1つ分の範囲を知らせておくと、縮めるときに丸ごと抜ける。
+        t.mark(slot, start)
+        out.push(BreakStep { hook, gap })
+    }
+    out
+}
+
+/// `draw_steps` が `steps` を返すように引いた数。
+pub fn draws_of(steps: Vec<BreakStep>) -> Vec<u64> {
+    let out: Vec<u64> = [steps.len()]
+    for s in steps {
+        out.push(s.hook)
+        out.push(match s.gap { .After => 0, .Together => 1, .Later => 2 })
+    }
+    out
+}
+
+/// 最初に試す、ありがちな並び。0 が選んだもので、大きいほど前に届いた。
+pub fn usual_steps(pool: u64) -> Vec<Vec<BreakStep>> {
+    let out: Vec<Vec<BreakStep>> = []
+    // 届いた順。これで壊れるなら、並べ替えるまでもない。
+    let all: Vec<BreakStep> = []
+    for k in 0..pool { all.push(BreakStep { hook: pool - 1 - k, gap: .After }) }
+    out.push(all.clone())
+    // 重複と、同時に届いた重複。
+    out.push([BreakStep { hook: 0, gap: .After }, BreakStep { hook: 0, gap: .After }].to_vec())
+    out.push([BreakStep { hook: 0, gap: .After }, BreakStep { hook: 0, gap: .Together }].to_vec())
+    if pool > 1 {
+        // 逆の順番。
+        let back: Vec<BreakStep> = []
+        for k in 0..pool { back.push(BreakStep { hook: k, gap: .After }) }
+        out.push(back)
+    }
+    out
+}
+
+pub fn gap_text(g: Gap) -> str {
+    match g { .After => "前の返事の後", .Together => "前と同時", .Later => "0.3秒あけて" }
+}
+
+/// 1つの並びを試した結果。
+pub enum Tried {
+    Fine,
+    /// 壊れた理由。
+    Broke(str),
+    /// 続けられない理由。
+    Halt(str),
+}
+
+/// 壊れる並びを探し、短くする。`try_steps` が実際に送る。どこにも触れないので、これだけで試せる。
+///
+/// `random` は並びを変えるための種。
+pub fn find_break(
+    pool: u64,
+    random: u64,
+    try_steps: (Vec<BreakStep>) -> Tried,
+    on_try: (u64, Option<u64>) -> (),
+) -> (Option<(Vec<BreakStep>, str, u64)>, u64, str) {
+    let tries: u64 = 0
+    let halt = ""
+    // 同じ並びは二度送らない。
+    let fine: Vec<Vec<BreakStep>> = []
+    let found: Option<(Vec<BreakStep>, str)> = .None
+    let seeds = usual_steps(pool)
+    for n in 0..BREAK_SEARCH {
+        let t = if n < seeds.len() { std.Tape.replaying(draws_of(seeds[n])) } else { std.tape.fresh(random + n) }
+        let steps = draw_steps(mut t, pool)
+        if steps.is_empty() || fine.contains(steps) { continue }
+        tries += 1
+        match try_steps(steps) {
+            .Fine => { fine.push(steps.clone()) }
+            .Broke(why) => { found = .Some((steps.clone(), why.clone())) }
+            .Halt(why) => { halt = why.clone() }
+        }
+        on_try(tries, if found is .Some(f) { .Some(f.0.len()) } else { .None })
+        if found is .Some(_) || !halt.is_empty() { break }
+    }
+    if found is .Some(first) {
+        let best = first.0.clone()
+        let why = first.1.clone()
+        let tape = std.Tape.replaying(draws_of(best))
+        let _ = draw_steps(mut tape, pool)
+        let c = std.tape.ShrinkCursor.new(move tape, 1000)
+        while tries < BREAK_TRIES && halt.is_empty() {
+            let next = c.next_candidate()
+            if move next is .Some(t) {
+                let steps = draw_steps(mut t, pool)
+                if steps == best { let _ = c.record_tape(move t); continue }
+                if steps.is_empty() || fine.contains(steps) { c.record_reject(); continue }
+                tries += 1
+                match try_steps(steps) {
+                    .Broke(text) => {
+                        if c.record_tape(move t) { best = steps.clone(); why = text.clone() }
+                    }
+                    .Fine => { fine.push(steps.clone()); c.record_reject() }
+                    .Halt(text) => { halt = text.clone(); c.record_reject() }
+                }
+                on_try(tries, .Some(best.len()))
+            } else { break }
+        }
+        return (.Some((best, why, first.0.len())), tries, halt)
+    }
+    (.None, tries, halt)
+}
+
+/// 探している間に来た指示。
+pub struct BreakWatch {
+    /// 探し終わってから行うもの。
+    pub waiting: Vec<HookCmd> = [],
+    priv asked: bool = false,
+}
+
+/// やめるように言われたか。
+priv fn BreakWatch.stop(mut w: BreakWatch, cmds: std.sync.Channel<HookCmd>) -> bool {
+    while !w.asked {
+        match cmds.try_recv() {
+            .Ok(.StopBreak) => { w.asked = true }
+            .Ok(other) => w.waiting.push(other.clone()),
+            .Err(.Closed) => { w.asked = true }
+            .Err(_) => break,
+        }
+    }
+    w.asked
+}
+
+/// アプリにつながるまで待つ。
+priv fn wait_up(to: (str, u16), mut w: BreakWatch, cmds: std.sync.Channel<HookCmd>) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let until = std.sys.Clock.now() + BREAK_UP_NS
+    while std.sys.Clock.now() < until && !w.stop(cmds) {
+        for addr in loopback_addrs(to.0, to.1) {
+            let ok = try {
+                let fd = std.sys.Net.connect(addr, .Some(timespec(1_000_000_000)))?
+                std.sys.Net.close_quiet(move fd)
+                true
+            } catch { std.sys.IoError { .. } => false }
+            if ok { return true }
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 200_000_000 })
+    }
+    false
+}
+
+priv fn run_line(command: str, dir: str, mut w: BreakWatch, cmds: std.sync.Channel<HookCmd>) -> Option<std.sys.Output> needs { std.sys.Process, std.sys.Clock } {
+    run_text(std.sys.Command { args: ["-c", command.clone()], cwd: dir.clone(), ..std.sys.command("/bin/sh") }, BREAK_CMD_NS) { w.stop(cmds) }
+}
+
+/// コマンドの出力の最後の行。
+priv fn last_line(o: std.sys.Output) -> str {
+    let out = ""
+    for l in std.text.lines(o.stdout) { if !l.trim().is_empty() { out = l.trim().clone() } }
+    for l in std.text.lines(o.stderr) { if !l.trim().is_empty() { out = l.trim().clone() } }
+    clean_text(std.bytes.of_str(out))
+}
+
+priv fn trouble_of(how: HookSent) -> Option<str> {
+    match how {
+        .Done { status, .. } => if status >= 500 { .Some("$status が返りました") } else { .None },
+        .Failed(why) => .Some(why.clone()),
+        .Sending => .Some("返事がありません"),
+    }
+}
+
+/// 探すときの設定。
+pub struct BreakPlan {
+    pub to: (str, u16),
+    pub reset: str = "",
+    pub check: str = "",
+    /// コマンドを動かすフォルダ。
+    pub dir: str,
+}
+
+/// 並びを1回送り、壊れたかを調べる。
+priv fn try_once(p: BreakPlan, pool: Vec<HookRecord>, steps: Vec<BreakStep>, mut w: BreakWatch, cmds: std.sync.Channel<HookCmd>) -> Tried needs {
+    std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Process
+} {
+    if !p.reset.is_empty() {
+        if run_line(p.reset, p.dir, mut w, cmds) is .Some(o) {
+            if !exit_ok(o) { return .Halt("reset が失敗しました: ${last_line(o)}") }
+        } else {
+            return .Halt(if w.stop(cmds) { "やめました" } else { "reset が終わりません" })
+        }
+    }
+    if !wait_up(p.to, mut w, cmds) { return .Halt(if w.stop(cmds) { "やめました" } else { "アプリにつながりません" }) }
+    let broke = ""
+    let i: u64 = 0
+    while i < steps.len() && broke.is_empty() {
+        if w.stop(cmds) { return .Halt("やめました") }
+        if steps[i].gap == Gap.Later { std.sys.Clock.sleep(std.time.Duration { ns: 300_000_000 }) }
+        let end = i + 1
+        while end < steps.len() && steps[end].gap == Gap.Together { end += 1 }
+        let results: Vec<HookSent> = []
+        scope {
+            let jobs: Vec<std.tasks.Task<HookSent, std.tasks.NoError>> = []
+            for k in i..end { jobs.push(fork { send_once(pool[steps[k].hook], p.to, cmds) }) }
+            for j in move jobs { results.push(j.join_ok()) }
+        }
+        for how in results { if broke.is_empty() && trouble_of(how) is .Some(why) { broke = why.clone() } }
+        i = end
+    }
+    if broke.is_empty() && !p.check.is_empty() {
+        if run_line(p.check, p.dir, mut w, cmds) is .Some(o) {
+            if !exit_ok(o) { broke = "check が失敗しました: ${last_line(o)}" }
+        } else if w.stop(cmds) {
+            return .Halt("やめました")
+        } else {
+            broke = "check が終わりません"
+        }
+    }
+    if broke.is_empty() { .Fine } else { .Broke(broke) }
+}
+
+/// 指示を受けながら、壊れる並びを探す。`waiting` は、探している間に頼まれた再送。
+pub fn run_break(
+    p: BreakPlan,
+    dir: str,
+    ids: Vec<str>,
+    cmds: std.sync.Channel<HookCmd>,
+    mut waiting: Vec<HookCmd>,
+    out: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+) needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Fs, terminal.TermWakeSys } {
+    tell(out, waker, .Hook(.Break(.Begin)))
+    let pool: Vec<HookRecord> = []
+    for id in ids { if load_hook(dir, id) is .Some(r) { pool.push(r) } }
+    if pool.is_empty() {
+        tell(out, waker, .Hook(.Break(.End { tries: 0, end: .Stopped("保存したファイルがありません") })))
+        return
+    }
+    let w = BreakWatch {}
+    let until = std.sys.Clock.now() + BREAK_NS
+    let (found, tries, halt) = find_break(pool.len(), std.sys.Clock.now(),
+        { steps => if std.sys.Clock.now() > until { Tried.Halt("時間の上限（5分）になりました") } else { try_once(p, pool, steps, mut w, cmds) } },
+        { n, best => tell(out, waker, .Hook(.Break(.Tried { tries: n, best }))) })
+    let end = if found is .Some(f) {
+        let again: u64 = 0
+        for _ in 0..BREAK_AGAIN { if try_once(p, pool, f.0, mut w, cmds) is .Broke(_) { again += 1 } }
+        let steps: Vec<BreakLine> = []
+        for s in f.0 {
+            let r = pool[s.hook]
+            let text = try { let h = parse_hook_head(r.raw_head)?; "${h.method} ${clean_text(std.bytes.of_str(h.target))}" } catch { BadRequest { .. } => "?" }
+            steps.push(BreakLine { id: r.id.clone(), text, gap: s.gap })
+        }
+        BreakEnd.Found { steps, why: f.1.clone(), first_len: f.2, again }
+    } else if halt.is_empty() { BreakEnd.Clean } else { BreakEnd.Stopped(halt) }
+    for c in w.waiting { waiting.push(c.clone()) }
+    tell(out, waker, .Hook(.Break(.End { tries, end })))
+}

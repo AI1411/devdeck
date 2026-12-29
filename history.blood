@@ -129,6 +129,7 @@ pub fn event_of(m: Msg, names: Vec<str>) -> Option<Event> {
         }
         .Test(.Hunt(.End { end: .Failed { round, .. }, .. })) => .Some(Event { text: "繰り返したテストが $round 回目に失敗", bad: true }),
         .Hook(.Arrived { item, .. }) => .Some(Event { text: "Webhook: ${item.method} ${item.target}", bad: false }),
+        .Hook(.Break(.End { end: .Found { steps, .. }, .. })) => .Some(Event { text: "${steps.len()} 件の Webhook で壊れた", bad: true }),
         .Hook(.Sent { how: .Failed(why), .. }) => .Some(Event { text: "Webhook の再送に失敗: $why", bad: true }),
         .Db(.Down { why, .. }) => .Some(Event { text: "DB: $why", bad: true }),
         _ => .None,

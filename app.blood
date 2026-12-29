@@ -11,6 +11,8 @@ pub enum Ask {
     SaveLog(u64),
     Test(TestCmd),
     Replay(str),
+    /// 壊れる並びを探す、やめる。
+    Hook(HookCmd),
     /// 巻き戻しの表示に入る、または今に戻る。
     Rewind,
     /// 記録をレポートに書き出す。
@@ -42,6 +44,8 @@ pub struct App {
     pub flash: str = "",
     /// 頼まれた仕事。行う側が取り出す。
     pub asks: Vec<Ask> = [],
+    /// 次に同じキーが来たら始める。
+    priv armed: bool = false,
     /// 今の時刻。描画と `apply` の前に、外から入れる。中では時計を読まない。
     pub now: u64 = 0,
     /// 巻き戻した画面か。プロセスやアプリに働きかける操作は受け付けない。
@@ -229,6 +233,7 @@ pub fn App.can(a: App, act: Act) -> bool {
         .Down | .Up => a.tab != Tab.Procs || a.procs.len() > 1,
         .Go(tab) => tab != a.tab && a.has(tab),
         .Replay => !a.hooks.sel.is_empty() && !a.hooks.forward.is_empty(),
+        .Break => a.hooks.breaking() || (!a.hooks.sel.is_empty() && !a.hooks.forward.is_empty()),
         .Hunt => a.tests.hunting() || a.tests.hunt_target() is .Some(_),
         .TestFailed => a.tests.tree.count.failed + a.tests.tree.count.broken > 0,
         .StopAll => { for q in a.procs { if can_stop(q.phase) { return true } }; false }
@@ -267,6 +272,7 @@ pub fn App.run_act(mut a: App, act: Act, cmds: std.sync.Channel<Cmd>) {
     let rows = a.log_rows
     let page = std.num.max<u64>(rows, 2).to_i64() - 1
     if !a.can(act) { return }
+    let armed = std.mem.replace(mut a.armed, false)
     match act {
         .Down => a.step(true),
         .Up => a.step(false),
@@ -275,6 +281,17 @@ pub fn App.run_act(mut a: App, act: Act, cmds: std.sync.Channel<Cmd>) {
         .Hunt => { if a.tests.hunting() { a.asks.push(.Test(.StopHunt)) } else if a.tests.hunt_target() is .Some(t) { a.tests.out_at = Pos { top: 0, follow: false }; a.asks.push(.Test(.Hunt(t))) } }
         .TestFailed => a.asks.push(.Test(.Failed(a.tests.tree.failed_targets()))),
         .Replay => a.asks.push(.Replay(a.hooks.sel.clone())),
+        .Break => {
+            if a.hooks.breaking() {
+                a.asks.push(.Hook(.StopBreak))
+            } else if armed {
+                a.asks.push(.Hook(.Break(a.hooks.sel.clone())))
+            } else {
+                // アプリの先で、本物の外部サービスが呼ばれるかもしれない。
+                a.armed = true
+                a.flash = "選んだ Webhook とその前の分を、並びを変えて ${a.hooks.forward} へ最大 $BREAK_TRIES 通り送ります。始めるなら、もう一度 B"
+            }
+        }
         .Reveal => a.hooks.toggle_reveal(),
         .Open => a.tests.set_open(true),
         .Close => a.tests.set_open(false),

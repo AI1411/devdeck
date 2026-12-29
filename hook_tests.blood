@@ -131,7 +131,7 @@ test "receives, stores and sends again over real sockets" {
             let ui = wake.waker()
             let stop = std.sync.Channel.new<u8>(0)
             defer std.sync.Channel.release(move stop)
-            let replays = std.sync.Channel.new<str>(0)
+            let replays = std.sync.Channel.new<HookCmd>(0)
             defer std.sync.Channel.release(move replays)
             let inbox = std.sync.Channel.new<Msg>(0)
             defer std.sync.Channel.release(move inbox)
@@ -140,13 +140,13 @@ test "receives, stores and sends again over real sockets" {
             let app_port = free_port()?
             let app_box = std.sync.Channel.new<Msg>(0)
             defer std.sync.Channel.release(move app_box)
-            let nothing = std.sync.Channel.new<str>(0)
+            let nothing = std.sync.Channel.new<HookCmd>(0)
             defer std.sync.Channel.release(move nothing)
             let hooks = "$dir/.devdeck/webhooks"
             let app_dir = "$dir/app"
             scope {
                 let server = fork { hook_server(port, hooks, true, stop, replays, inbox, ui) }
-                let sender = fork { replay_worker(hooks, ("127.0.0.1", app_port), replays, inbox, ui) }
+                let sender = fork { replay_worker(hooks, BreakPlan { to: ("127.0.0.1", app_port), dir: dir.clone() }, replays, inbox, ui) }
                 let app = fork { hook_server(app_port, app_dir, false, stop, nothing, app_box, ui) }
                 let up = next_hook(inbox) is .Some(.Loaded(_)) && next_hook(inbox) is .Some(.Listening)
                     && next_hook(app_box) is .Some(.Loaded(_)) && next_hook(app_box) is .Some(.Listening)
@@ -195,7 +195,7 @@ test "a busy port and a stopped app are reported" {
             let ui = wake.waker()
             let stop = std.sync.Channel.new<u8>(0)
             defer std.sync.Channel.release(move stop)
-            let replays = std.sync.Channel.new<str>(0)
+            let replays = std.sync.Channel.new<HookCmd>(0)
             defer std.sync.Channel.release(move replays)
             let inbox = std.sync.Channel.new<Msg>(0)
             defer std.sync.Channel.release(move inbox)
@@ -208,8 +208,8 @@ test "a busy port and a stopped app are reported" {
                 let server = fork { hook_server(port, dir, false, stop, replays, inbox, ui) }
                 let loaded = next_hook(inbox)
                 let busy = next_hook(inbox)
-                let sender = fork { replay_worker(dir, ("127.0.0.1", gone), replays, inbox, ui) }
-                let _ = replays.send("5-0")
+                let sender = fork { replay_worker(dir, BreakPlan { to: ("127.0.0.1", gone), dir: dir.clone() }, replays, inbox, ui) }
+                let _ = replays.send(.Replay("5-0"))
                 let sending = next_hook(inbox)
                 let failed = next_hook(inbox)
                 std.sync.Channel.close(stop)

@@ -1,0 +1,91 @@
+/// 壊れる Webhook の並びを探し、短くするところを確かめる。
+namespace devdeck
+
+priv fn hooks_of(steps: Vec<BreakStep>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for s in steps { out.push(s.hook) }
+    out
+}
+
+test "steps survive the trip through the tape" {
+    for seed in 0u64..200 {
+        let t = std.tape.fresh(seed)
+        let steps = draw_steps(mut t, 4)
+        assert steps.len() <= BREAK_LEN
+        let again = std.Tape.replaying(draws_of(steps))
+        assert draw_steps(mut again, 4) == steps
+        assert again.at == again.draws.len()
+    }
+}
+
+test "shrinks to the shortest order that breaks" {
+    // 3 の後に 1 が来ると壊れる。ほかは関係ない。
+    let sent: u64 = 0
+    let shown: u64 = 0
+    let (found, tries, halt) = find_break(6, 7,
+        { steps =>
+            sent += 1
+            let seen = false
+            let broke = false
+            for s in steps { if s.hook == 3 { seen = true } else if s.hook == 1 && seen { broke = true } }
+            if broke { Tried.Broke("500") } else { Tried.Fine }
+        },
+        { n, _ => shown = n })
+    assert found is .Some(f) && hooks_of(f.0) == [3u64, 1].to_vec() && f.0[1].gap == Gap.After && f.1 == "500"
+    assert halt.is_empty() && tries == sent && shown == tries && tries <= BREAK_TRIES
+}
+
+test "keeps the timing when only that breaks the app" {
+    let (found, _, _) = find_break(3, 11,
+        { steps =>
+            let broke = false
+            for i in 1u64..steps.len() { if steps[i].gap == Gap.Together && steps[i].hook == steps[i - 1].hook { broke = true } }
+            if broke { Tried.Broke("500") } else { Tried.Fine }
+        },
+        { _, _ => })
+    assert found is .Some(f) && f.0 == [BreakStep { hook: 0, gap: .After }, BreakStep { hook: 0, gap: .Together }].to_vec()
+}
+
+test "stops at the limit or when it can not go on" {
+    let (none, tries, _) = find_break(4, 1, { _ => Tried.Fine }, { _, _ => })
+    assert none is .None && tries > 20 && tries <= BREAK_TRIES
+    let calls: u64 = 0
+    let (kept, _, halt) = find_break(4, 1,
+        { _ => calls += 1; if calls == 1 { Tried.Broke("500") } else { Tried.Halt("つながりません") } },
+        { _, _ => })
+    // 途中でやめても、そこまでに見つけたものは残る。
+    assert kept is .Some(f) && f.0.len() == 4 && halt == "つながりません" && calls == 2
+}
+
+test "asks twice before sending and shows the result" {
+    let a = sample_app(1)
+    a.hooks.port = 4000
+    a.hooks.forward = "http://127.0.0.1:1"
+    a.tab = .Hooks
+    let _ = a.apply(.Hook(.Loaded([HookItem { id: "9-0", at: "", method: "POST", target: "/pay", size: 1 }])))
+    let cmds = std.sync.Channel.new<Cmd>(0)
+    defer std.sync.Channel.release(move cmds)
+    let _ = a.on_event(key('B'), b"", cmds)
+    assert a.asks.is_empty() && a.flash.contains("もう一度 B")
+    // 間にほかの操作を挟むと、始めからになる。
+    let _ = a.on_event(key('v'), b"", cmds)
+    let _ = a.on_event(key('B'), b"", cmds)
+    assert a.asks.is_empty()
+    let _ = a.on_event(key('B'), b"", cmds)
+    assert a.asks.len() == 1 && a.asks[0] is .Hook(.Break(id)) && id == "9-0"
+    a.asks.clear()
+    let _ = a.apply(.Hook(.Break(.Begin)))
+    let _ = a.apply(.Hook(.Break(.Tried { tries: 5, best: .Some(4) })))
+    let t = tui.TestApp.new<Msg>(120, 24)
+    t.draw { mut v => a.draw(mut v) }
+    assert t.contains("5/200 通り") && t.contains("今は 4 件")
+    let _ = a.on_event(key('B'), b"", cmds)
+    assert a.asks.len() == 1 && a.asks[0] is .Hook(.StopBreak)
+    let line = BreakLine { id: "9-0", text: "POST /pay", gap: .Together }
+    let _ = a.apply(.Hook(.Break(.End { tries: 30, end: .Found { steps: [BreakLine { id: "9-0", text: "POST /pay", gap: .After }, line].to_vec(), why: "500 が返りました", first_len: 6, again: 2 } })))
+    t.draw { mut v => a.draw(mut v) }
+    assert t.contains("2 件の並びで壊れました") && t.contains("前と同時") && t.contains("2 回壊れました")
+    let _ = a.on_event(key('j'), b"", cmds)
+    t.draw { mut v => a.draw(mut v) }
+    assert !t.contains("壊れました")
+}

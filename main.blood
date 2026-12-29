@@ -142,7 +142,7 @@ priv fn save_log(p: ProcView, nth: u64, dir: str) -> str needs { std.sys.Clock, 
 priv fn hook_dir(base_dir: str) -> str { std.path.join(base_dir, ".devdeck/webhooks") }
 
 /// 画面が頼んだ仕事を行う。
-priv fn do_asks(mut d: Deck, base_dir: str, tests: std.sync.Channel<TestCmd>, replays: std.sync.Channel<str>) needs { std.sys.Clock, std.sys.Fs } {
+priv fn do_asks(mut d: Deck, base_dir: str, tests: std.sync.Channel<TestCmd>, replays: std.sync.Channel<HookCmd>) needs { std.sys.Clock, std.sys.Fs } {
     let asks = std.mem.take(mut d.app.asks)
     for ask in asks {
         match ask {
@@ -152,7 +152,8 @@ priv fn do_asks(mut d: Deck, base_dir: str, tests: std.sync.Channel<TestCmd>, re
                     std.sys.IoError { kind, .. } => "$dir に保存できません: ${io_text(kind)}",
                 }
             }
-            .Replay(id) => { let _ = replays.send(id.clone()) }
+            .Replay(id) => { let _ = replays.send(.Replay(id.clone())) }
+            .Hook(cmd) => { let _ = replays.send(cmd.clone()) }
             .Test(cmd) => { let _ = tests.send(cmd.clone()) }
             // 画面の側で済んでいる。
             .Rewind => {}
@@ -210,10 +211,12 @@ priv fn run_deck(file: str, cfg: Config) -> u8 needs {
     defer std.sync.Channel.release(move probes)
     let tests = std.sync.Channel.new<TestCmd>(0)
     defer std.sync.Channel.release(move tests)
-    let replays = std.sync.Channel.new<str>(0)
+    let replays = std.sync.Channel.new<HookCmd>(0)
     defer std.sync.Channel.release(move replays)
     let hooks = hook_dir(cfg.base_dir)
     let hook_to: (str, u16) = if cfg.webhook is .Some(w) && w.forward is .Some(to) { to.clone() } else { ("", 0) }
+    let (reset, check) = if cfg.webhook is .Some(w) { (w.reset.clone(), w.check.clone()) } else { ("", "") }
+    let break_plan = BreakPlan { to: hook_to.clone(), reset, check, dir: cfg.base_dir.clone() }
     // 何も送らない。閉じることが、ほかのタスクへの終わりの合図になる。
     let stop = std.sync.Channel.new<u8>(0)
     defer std.sync.Channel.release(move stop)
@@ -239,7 +242,7 @@ priv fn run_deck(file: str, cfg: Config) -> u8 needs {
             let port = w.port
             let auto = w.auto_forward
             extra.push(fork { hook_server(port, hooks, auto, stop, replays, inbox, ui_waker) })
-            if hook_to.1 != 0 { extra.push(fork { replay_worker(hooks, hook_to, replays, inbox, ui_waker) }) }
+            if hook_to.1 != 0 { extra.push(fork { replay_worker(hooks, break_plan, replays, inbox, ui_waker) }) }
         }
         if !db_url.is_empty() { extra.push(fork { watch_db(db_url, stop, inbox, ui_waker) }) }
         let status = tui.run(
