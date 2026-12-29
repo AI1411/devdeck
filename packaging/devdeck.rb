@@ -15,6 +15,8 @@ class Devdeck < Formula
 
   def install
     source = buildpath
+    # Blood はソースの中にキャッシュを置けない。Homebrew の仮のホームはソースの中にある。
+    ENV["XDG_CACHE_HOME"] = (buildpath.parent/"blood-cache").to_s
     resource("blood").stage do
       compiler = Pathname.pwd/"blood"
       cd source do
