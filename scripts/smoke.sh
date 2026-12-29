@@ -46,7 +46,23 @@ port = 47124
 forward = "http://127.0.0.1:47123"
 
 [mcp]
+
+[[plugin]]
+file = "shape.lua"
+
+[[plugin]]
+file = "endless.lua"
 TOML
+cat >"$dir/shape.lua" <<'LUA'
+local seen = 0
+function on_line(process, line)
+  if process ~= "stubborn" then return end
+  seen = seen + 1
+  return (line:gsub("ready", "整形済み"))
+end
+function view() return { "stubborn の行 " .. seen } end
+LUA
+echo 'function on_line() while true do end end' >"$dir/endless.lua"
 mkdir "$dir/src" "$dir/gosrc"
 printf 'module example.com/smoke\n\ngo 1.21\n' >"$dir/gosrc/go.mod"
 go_test() { printf 'package smoke\n\nimport "testing"\n\nfunc TestSmoke(t *testing.T) { t.%s("smoke-output") }\n' "$1" >"$dir/gosrc/a_test.go"; }
@@ -126,6 +142,16 @@ expect "1 件の並びで壊れました"
 expect "3 回送り直し、3 回壊れました"
 [ "$(ls "$dir/.devdeck/webhooks" | wc -l)" -eq 1 ] || fail "Webhook が保存されていない"
 
+# Lua のプラグイン。書き換えた行を画面に、元の行をファイルに出し、終わらないものは止める。
+tmux send-keys -t "$session" C-p
+expect "コマンドパレット"
+tmux send-keys -t "$session" "stubborn: ログ" Enter
+expect "stubborn-整形済み"
+grep -q "stubborn-ready" "$dir/logs/stubborn.log" || fail "元のログがファイルに書かれていない"
+tmux send-keys -t "$session" 5
+expect "stubborn の行 1"
+expect "止めました: 1回に使える量の上限"
+
 # 巻き戻し。過去の画面では操作が効かず、戻ると今の画面になる。
 tmux send-keys -t "$session" 1 b
 expect "◀ 巻き戻し"
@@ -163,4 +189,4 @@ expect "EXIT=0"
 [ ! -e "$dir/.devdeck/devdeck.sock" ] || fail "MCP のソケットが残っている"
 ask devdeck_status '{}' | grep -q "動いていません" || fail "止まっているときの MCP の答えがおかしい"
 [ "$(left)" = 0 ] || fail "終了した後に子プロセスが残っている"
-echo "ok: 起動順、画面の表示、停止、再起動、検索、監視、Go のテスト、Webhook、巻き戻し、レポート、MCP、後始末"
+echo "ok: 起動順、画面の表示、停止、再起動、検索、監視、Go のテスト、Webhook、巻き戻し、レポート、MCP、プラグイン、後始末"

@@ -1,0 +1,94 @@
+/// Lua のプラグインによる書き換えと集計。
+namespace devdeck
+
+priv fn filter_of(sources: Vec<str>) -> Filter {
+    let all: Vec<Result<str, str>> = []
+    for s in sources { all.push(.Ok(s.clone())) }
+    Filter.new(["api", "web"], all)
+}
+
+priv fn fed(mut f: Filter, proc: u64, text: str) -> str { std.text.from_utf8_lossy(f.feed(proc, std.bytes.of_str(text))) }
+
+priv const RESET: str = "\x1b[0m"
+
+test "rewrites, hides, and keeps lines in order" {
+    let f = filter_of(["""
+function on_line(process, line)
+  if line == "" then return end
+  if line:find("health") then return false end
+  if process == "api" then return (line:gsub("token=%w+", "token=***")) end
+end
+"""])
+    assert fed(mut f, 0, "GET /heal") == ""
+    assert fed(mut f, 0, "th\nPOST token=abc\r\n\nあ") == "${RESET}POST token=***\n\n"
+    // 書き換えなかった行の色は、そのまま残す。
+    assert fed(mut f, 0, "\n\x1b[31mred\x1b[0m\n") == "あ\n\x1b[31mred\x1b[0m\n"
+    // プロセスごとに分けて持ち、終わるときは改行を待たない。
+    assert fed(mut f, 0, "tail") == "" && fed(mut f, 1, "token=abc\n") == "token=abc\n"
+    assert std.text.from_utf8_lossy(f.flush(0)) == "tail" && f.flush(0).is_empty()
+}
+
+test "passes each line through the plugins in order and shows the tallies" {
+    let f = filter_of([
+        "local n = 0\nfunction on_line(p, l) n = n + 1; return l .. '!' end\nfunction view() return { 'lines ' .. n, n } end",
+        "local last\nfunction on_line(p, l) last = l end\nfunction view() return last end",
+    ])
+    assert fed(mut f, 1, "a\nb\n") == "${RESET}a!\n${RESET}b!\n"
+    let got = f.tallies()
+    assert got.len() == 2
+    assert got[0] is .Lines { nth, lines } && nth == 0 && lines == ["lines 2", "2"]
+    assert got[1] is .Lines { nth, lines } && nth == 1 && lines == ["b!"]
+    // 変わっていなければ、何も知らせない。
+    assert f.tallies().is_empty()
+}
+
+priv fn reason(source: str, line: str) -> str {
+    let f = filter_of([source.clone()])
+    let out = fed(mut f, 0, "$line\n")
+    out.push(fed(mut f, 0, "next\n"))
+    for m in f.tallies() { if m is .Broken { why, .. } { return "$out|$why" } }
+    "$out|"
+}
+
+test "stops a runaway or failing plugin without losing the log" {
+    assert reason("function on_line() while true do end end", "x").starts_with("x\nnext\n|1回に使える量の上限")
+    assert reason("function on_line() pcall(function() while true do end end) return false end", "x").starts_with("x\nnext\n|1回に使える量の上限")
+    assert reason("function on_line() local t = {} while true do t[#t + 1] = string.rep('x', 1000000) end end", "x").contains("next\n|1回に使える量の上限")
+    assert reason("function on_line() error('boom') end", "x") == "x\nnext\n|boom"
+    assert reason("function on_line() return 1 end", "x").contains("number")
+    assert reason("while true do end", "x").contains("next\n|1回に使える量の上限")
+    assert reason("function on_line(", "x").len() > "x\nnext\n|".len()
+    assert reason("x = 1", "x").contains("on_line も view もありません")
+    assert reason("function view() return { {} } end", "x").contains("1 番目")
+}
+
+test "gives Lua no way to reach files, processes, the network, or the environment" {
+    for name in ["io", "os", "debug", "package", "require", "dofile", "loadfile", "load", "loadstring"] {
+        let f = filter_of(["function view() return type($name) end"])
+        assert f.tallies()[0] is .Lines { lines, .. } && lines == ["nil"]
+    }
+}
+
+test "does not let a long run or a long line pile up" {
+    let f = filter_of(["local n = 0\nfunction on_line(p, l) n = n + 1; return l:upper() end\nfunction view() return 'n=' .. n end"])
+    let bytes: u64 = 0
+    for _ in 0u64..20_000 { bytes += fed(mut f, 0, "some ordinary log line\n").len() }
+    assert bytes == 20_000 * (RESET.len() + 23)
+    let long = ""
+    for _ in 0u64..1000 { long.push("0123456789") }
+    assert fed(mut f, 0, long).len() >= 8192
+    assert f.tallies()[0] is .Lines { lines, .. } && lines == ["n=20001"]
+}
+
+test "keeps the tally in the history and the report" {
+    let d = sample_deck(1)
+    d.app.tally = TallyView.new(["errors.lua"])
+    d.history = History.new(d.app)
+    assert d.app.has(.Tally) && d.app.tally.badge() == ""
+    let _ = d.apply(1, .Tally(.Lines { nth: 0, lines: ["500: 3"] }))
+    let _ = d.apply(2, .Tally(.Broken { nth: 0, why: "boom" }))
+    assert d.app.tally.badge() == "✕1"
+    assert d.history.view_at(1).tally.items[0].lines == ["500: 3"] && d.history.view_at(1).tally.items[0].broken.is_empty()
+    let (back, _) = decode_report(d.encode(3).view_of())?
+    assert back.app.tally.items[0].name == "errors.lua" && back.app.tally.items[0].broken == "boom"
+}
