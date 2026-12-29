@@ -28,9 +28,7 @@ devdeck --version
 | ツール | 役割 | devdeck との違い |
 | --- | --- | --- |
 | sweeper / portly | すでに動いているプロセスやポートを調べて止める | devdeck は自分が起動したものだけを扱う |
-| logpeek | Docker Compose のログを見るデスクトップアプリ | devdeck は端末で動き、起動と停止も行う |
 | mockly | 決めた応答を返すモックサーバー | devdeck は受信したWebhookを保存して再送する |
-| dbpilot | SQLを実行するDBクライアント | devdeck は実行中のクエリとロックを見るだけ |
 
 ## 品質要件
 

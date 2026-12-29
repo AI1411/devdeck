@@ -298,7 +298,7 @@ Host、Content-Length、Connection、Transfer-Encoding は送信時に作り直�
 
 **PostgreSQLの実行中クエリを見る**　先行要件　R15
 
-`pkg/pg` で `pg_stat_activity` を読む。接続先は `url_env` で環境変数の名前を指定し、設定ファイルにURLを直接書かせない。Blood のTLSは未監査なので、この端末のDBへ `sslmode=disable` でつなぐ場合だけに限る。認証は SCRAM に対応し、MD5 は使えない。実行時間の上限を2秒にし、読み取り専用で使う。`pg_blocking_pids()` はロックの管理表を止めて調べるため、待っている接続にだけ使う。相手が固まったときは、別のタスクから6秒で打ち切る。権限が足りず本文が見えないクエリは、その旨を表示する。DBクライアントの dbpilot とは違い、任意のSQLは実行しない。
+`pkg/pg` で `pg_stat_activity` を読む。接続先は `url_env` で環境変数の名前を指定し、設定ファイルにURLを直接書かせない。Blood のTLSは未監査なので、この端末のDBへ `sslmode=disable` でつなぐ場合だけに限る。認証は SCRAM に対応し、MD5 は使えない。実行時間の上限を2秒にし、読み取り専用で使う。`pg_blocking_pids()` はロックの管理表を止めて調べるため、待っている接続にだけ使う。相手が固まったときは、別のタスクから6秒で打ち切る。権限が足りず本文が見えないクエリは、その旨を表示する。DBクライアントではないので、任意のSQLは実行しない。
 
 [受け入れテストの条件](requirements.md#r22)
 
