@@ -23,11 +23,13 @@ priv fn absorb(mut seen: Seen, move msg: Msg) {
 
 /// `needle` がログに出るまで受け取る。`needle` が空なら `AllStopped` まで。
 priv fn pump(ch: std.sync.Channel<Msg>, mut seen: Seen, needle: str) -> bool {
-    for _ in 0u64..400 {
+    // 1回に届く量は OS で違うので、受け取った回数ではなく、何も届かなかった回数を数える。
+    let quiet: u64 = 0
+    while quiet < 400 {
         if seen.done || (needle.len() > 0 && seen.log.contains(needle)) { return true }
         match ch.recv_timeout(25_000_000) {
             .Ok(m) => absorb(mut seen, move m),
-            .Err(_) => {}
+            .Err(_) => { quiet += 1 }
         }
     }
     false
