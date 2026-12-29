@@ -1,0 +1,302 @@
+/// 画面の状態、描画、キー操作。
+namespace devdeck
+
+pub struct ProcView {
+    pub name: str,
+    pub command: str,
+    pub phase: Phase = .Stopped,
+    /// 起動を画面に反映した時刻。0 なら動いていない。
+    pub since_ns: u64 = 0,
+    pub log: LogBuf,
+    /// 表示の先頭の行番号。`follow` の間は使わない。
+    pub top: u64 = 0,
+    pub follow: bool = true,
+    pub skip: u64 = 0,
+}
+
+pub struct App {
+    pub source: str,
+    pub procs: Vec<ProcView>,
+    pub selected: u64 = 0,
+    pub list_top: u64 = 0,
+    pub log_rows: u64 = 0,
+    pub list_rows: u64 = 0,
+    pub help: bool = false,
+    pub quitting: bool = false,
+    /// 最後に知らせたPTYの大きさ。
+    pub sent_size: (u16, u16),
+}
+
+pub fn App.new(source: str, specs: Vec<ProcSpec>) -> App {
+    let procs: Vec<ProcView> = []
+    for s in specs {
+        procs.push(ProcView { name: s.name.clone(), command: s.command.clone(), log: LogBuf.new() })
+    }
+    App { source: source.clone(), procs: move procs, sent_size: (0, 0) }
+}
+
+pub fn Phase.is_live(p: Phase) -> bool { (p is .Running) || (p is .Stopping) }
+
+pub fn App.live_count(a: App) -> u64 {
+    let n: u64 = 0
+    for p in a.procs { if p.phase.is_live() { n += 1 } }
+    n
+}
+
+/// 一覧の幅。狭い画面ではログを優先する。
+pub fn list_width(cols: u16) -> u16 {
+    if cols >= 100 { 30 } else if cols >= 60 { 24 } else { 16 }
+}
+
+/// 子プロセスに知らせる端末の大きさ。ログ欄に合わせる。
+pub fn pty_size(cols: u16, rows: u16) -> (u16, u16) {
+    let used = list_width(cols) + 3
+    let c: u16 = if cols > used + 20 { cols - used } else { 20 }
+    let r: u16 = if rows > 9 { rows - 4 } else { 5 }
+    (r, c)
+}
+
+pub fn uptime_text(ns: u64) -> str {
+    let s = ns / 1_000_000_000
+    if s < 60 { return "${s}s" }
+    let m = s / 60
+    if m < 60 { return "${m}m${s % 60}s" }
+    "${m / 60}h${m % 60}m"
+}
+
+/// 裏側から届いたメッセージを状態に反映する。
+pub fn App.apply(mut a: App, move msg: Msg) -> tui.Action {
+    match move msg {
+        .Output { proc, bytes } => {
+            if proc < a.procs.len() { a.procs[proc].log.push(bytes.view_of()) }
+            .Redraw
+        }
+        .Notice { proc, text } => {
+            if proc < a.procs.len() { a.procs[proc].log.notice(text) }
+            .Redraw
+        }
+        .Changed { proc, phase } => {
+            if proc < a.procs.len() {
+                a.procs[proc].phase = phase
+                if !(phase is .Stopping) { a.procs[proc].since_ns = 0 }
+            }
+            .Redraw
+        }
+        .AllStopped => .Quit,
+        .Select(i) => {
+            if i < a.procs.len() { a.selected = i }
+            .Redraw
+        }
+    }
+}
+
+priv fn log_top(p: ProcView, rows: u64) -> u64 {
+    let last = p.log.end().saturating_sub(rows)
+    let lowest = std.num.max<u64>(p.log.first(), last)
+    if p.follow { return lowest }
+    std.num.clamp<u64>(p.top, p.log.first(), lowest)
+}
+
+/// 選択中のログを `delta` 行動かす。末尾に着いたら追従に戻る。
+pub fn App.scroll(mut a: App, delta: i64) {
+    let rows = a.log_rows
+    let i = a.selected
+    let at = log_top(a.procs[i], rows)
+    let bottom = std.num.max<u64>(a.procs[i].log.first(), a.procs[i].log.end().saturating_sub(rows))
+    let to = if delta < 0 { at.saturating_sub(delta.unsigned_abs()) } else { at + delta.to_u64() }
+    to = std.num.clamp<u64>(to, a.procs[i].log.first(), bottom)
+    a.procs[i].top = to
+    a.procs[i].follow = to >= bottom && delta >= 0
+}
+
+priv fn pressed(ev: terminal.Event, code: u32, mods: u8 = 0) -> bool {
+    tui.matches_chord(tui.chord(code, mods), ev)
+}
+
+priv fn send_all(a: App, cmds: std.sync.Channel<Cmd>, make: u64 -> Cmd) {
+    for i in 0..a.procs.len() { let _ = cmds.send(make(i)) }
+}
+
+/// キーとマウスの操作。裏側への指示は `cmds` に入れる。
+pub fn App.on_event(mut a: App, ev: terminal.Event, cmds: std.sync.Channel<Cmd>) -> tui.Action {
+    if ev is .Mouse { kind, .. } {
+        if kind == terminal.MOUSE_SCROLL_UP { a.scroll(-3); return .Redraw }
+        if kind == terminal.MOUSE_SCROLL_DOWN { a.scroll(3); return .Redraw }
+        return .None
+    }
+    if ev is .Resize { .. } { return .Redraw }
+    if pressed(ev, 'q') || pressed(ev, 'c', terminal.MOD_CTRL) {
+        // 2回目は猶予を待たない。
+        let _ = cmds.send(if a.quitting { Cmd.Kill } else { Cmd.Shutdown })
+        a.quitting = true
+        a.help = false
+        return .Redraw
+    }
+    if a.help {
+        if ev is .Key { kind, .. } && kind != terminal.KEY_RELEASE {
+            a.help = false
+            return .Redraw
+        }
+        return .None
+    }
+    let n = a.procs.len()
+    let page = std.num.max<u64>(a.log_rows, 2).to_i64() - 1
+    let i = a.selected
+    if pressed(ev, 'j') || pressed(ev, terminal.KEY_DOWN) {
+        a.selected = (i + 1) % n
+    } else if pressed(ev, 'k') || pressed(ev, terminal.KEY_UP) {
+        a.selected = (i + n - 1) % n
+    } else if pressed(ev, 's') {
+        let live = a.procs[i].phase is .Running
+        let _ = cmds.send(if live { Cmd.Stop(i) } else { Cmd.Start(i) })
+    } else if pressed(ev, 'r') {
+        let _ = cmds.send(.Restart(i))
+    } else if pressed(ev, 'S') {
+        send_all(a, cmds) { j => Cmd.Start(j) }
+    } else if pressed(ev, 'X') {
+        send_all(a, cmds) { j => Cmd.Stop(j) }
+    } else if pressed(ev, 'R') {
+        send_all(a, cmds) { j => Cmd.Restart(j) }
+    } else if pressed(ev, terminal.KEY_PAGE_UP) || pressed(ev, 'u', terminal.MOD_CTRL) {
+        a.scroll(-page)
+    } else if pressed(ev, terminal.KEY_PAGE_DOWN) || pressed(ev, 'd', terminal.MOD_CTRL) {
+        a.scroll(page)
+    } else if pressed(ev, 'g') || pressed(ev, terminal.KEY_HOME) {
+        a.procs[i].top = a.procs[i].log.first()
+        a.procs[i].follow = false
+    } else if pressed(ev, 'G') || pressed(ev, terminal.KEY_END) {
+        a.procs[i].follow = true
+    } else if pressed(ev, terminal.KEY_RIGHT) || pressed(ev, 'l') {
+        a.procs[i].skip += 8
+    } else if pressed(ev, terminal.KEY_LEFT) || pressed(ev, 'h') {
+        a.procs[i].skip = a.procs[i].skip.saturating_sub(8)
+    } else if pressed(ev, 'c') {
+        a.procs[i].log.clear()
+        a.procs[i].follow = true
+    } else if pressed(ev, '?') {
+        a.help = true
+    } else {
+        return .None
+    }
+    .Redraw
+}
+
+priv fn phase_mark(p: Phase, th: tui.Theme) -> (str, tui.InkPen) {
+    match p {
+        .Running { .. } => ("●", th.ok),
+        .Stopping { .. } => ("◐", th.warn),
+        .Stopped => ("○", th.faint),
+        .Exited { code } => if code == 0 { ("○", th.quiet) } else { ("✕", th.danger) },
+        .Crashed { .. } | .Failed => ("✕", th.danger),
+    }
+}
+
+priv fn phase_text(p: ProcView, now: u64) -> str {
+    match p.phase {
+        .Running { .. } => uptime_text(now.saturating_sub(p.since_ns)),
+        .Stopping { .. } => "停止中",
+        .Stopped => "停止",
+        .Exited { code } => if code == 0 { "完了" } else { "終了 $code" },
+        .Crashed { signal } => "SIG $signal",
+        .Failed => "起動失敗",
+    }
+}
+
+priv fn draw_list(mut a: App, mut v: tui.View<Msg>, width: u16) {
+    let th = v.theme()
+    let now = v.now()
+    let rows = a.list_rows
+    if a.selected < a.list_top { a.list_top = a.selected }
+    if rows > 0 && a.selected >= a.list_top + rows { a.list_top = a.selected - rows + 1 }
+    v.col_keyed("list", width: .fixed(width), height: .Fill, clip: true) { v =>
+        for i in a.list_top..std.num.min<u64>(a.list_top + rows, a.procs.len()) {
+            if a.procs[i].phase.is_live() && a.procs[i].since_ns == 0 { a.procs[i].since_ns = now }
+            let (mark, pen) = phase_mark(a.procs[i].phase, th)
+            let on = i == a.selected
+            v.indexed(i) { v =>
+                v.row_keyed("proc", width: .Fill, height: .fixed(1), gap: 1, padding: .x(1), selected: on,
+                    background: if on { th.selected } else { ui.tokens.PackedColor.default() }) { v =>
+                    v.text(mark, foreground: pen.foreground, width: .fixed(1))
+                    v.text(a.procs[i].name, width: .Fill, height: .fixed(1), foreground: th.text.foreground, bold: on)
+                    v.text(phase_text(a.procs[i], now), height: .fixed(1), foreground: pen.foreground)
+                }
+                v.on_click(.Select(i))
+            }
+        }
+    }
+}
+
+priv fn draw_log(a: App, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let p = a.procs[a.selected]
+    let top = log_top(p, a.log_rows)
+    let end = std.num.min<u64>(top + a.log_rows, p.log.end())
+    v.col_keyed("log", width: .Fill, height: .Fill, clip: true, padding: .x(1)) { v =>
+        v.row(width: .Fill, height: .fixed(1), gap: 2) { v =>
+            v.text(p.name, foreground: th.title.foreground, bold: true, height: .fixed(1))
+            v.text(p.command, foreground: th.quiet.foreground, width: .Fill, height: .fixed(1))
+            if p.skip > 0 { v.text("→${p.skip}桁", foreground: th.warn.foreground, height: .fixed(1)) }
+            if !p.follow { v.text("${end}/${p.log.end()}行 Gで最新へ", foreground: th.warn.foreground, height: .fixed(1)) }
+        }
+        v.divider(foreground: th.border)
+        for n in top..end {
+            let segs = skip_columns(p.log.line(n), p.skip)
+            v.rich(width: .Fill, height: .fixed(1), foreground: th.text.foreground) { v =>
+                if segs.is_empty() { v.span(" ") }
+                for s in segs { v.span(s.text, s.style) }
+            }
+        }
+    }
+}
+
+priv fn draw_help(mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let rows = [
+        ("j / k / ↑ / ↓", "プロセスを選ぶ"),
+        ("s", "起動 / 停止"),
+        ("r", "再起動"),
+        ("S / X / R", "すべて起動 / 停止 / 再起動"),
+        ("PgUp / PgDn", "ログを送る（Ctrl-u / Ctrl-d）"),
+        ("g / G", "ログの先頭 / 最新"),
+        ("← / →", "ログを横に送る（h / l）"),
+        ("c", "ログを消す"),
+        ("q", "すべて止めて終わる（2回で強制終了）"),
+    ]
+    tui.kit.modal(mut v, "help", "キー操作", .{ width: .fixed(56) }) { mut v =>
+        for r in rows {
+            v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+                v.text(r.0, width: .fixed(15), foreground: th.accent.foreground, bold: true, height: .fixed(1))
+                v.text(r.1, width: .Fill, foreground: th.text.foreground, height: .fixed(1))
+            }
+        }
+    }
+}
+
+pub fn App.draw(mut a: App, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let cols = v.width()
+    let rows = v.height()
+    a.list_rows = rows.to_u64().saturating_sub(2)
+    a.log_rows = rows.to_u64().saturating_sub(4)
+    let live = a.live_count()
+    v.col(width: .Fill, height: .Fill) { v =>
+        tui.kit.status_bar(mut v, "top", "devdeck", "${a.source}  $live/${a.procs.len()} 稼働中")
+        v.row(width: .Fill, height: .Fill) { v =>
+            draw_list(mut a, mut v, list_width(cols))
+            v.divider(axis: .Vertical, foreground: th.border)
+            draw_log(a, mut v)
+        }
+        if a.quitting {
+            v.text(" プロセスを停止しています…  もう一度 q を押すと強制終了します", foreground: th.warn.foreground, height: .fixed(1), width: .Fill)
+        } else {
+            tui.kit.key_hints(mut v, "hints", [
+                tui.kit.KeyHint { key: "s", label: "起動/停止" },
+                tui.kit.KeyHint { key: "r", label: "再起動" },
+                tui.kit.KeyHint { key: "S X R", label: "一括" },
+                tui.kit.KeyHint { key: "?", label: "キー操作" },
+                tui.kit.KeyHint { key: "q", label: "終了" },
+            ])
+        }
+    }
+    if a.help { draw_help(mut v) }
+}
