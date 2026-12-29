@@ -95,7 +95,7 @@ priv fn do_asks(mut a: App, base_dir: str, tests: std.sync.Channel<TestCmd>, rep
 }
 
 priv fn run_deck(file: str, cfg: Config) -> u8 needs {
-    std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.ProcSys,
+    std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.ProcSys, std.sys.Random, std.sys.Dns,
     std.os.Libc, std.os.ExitCleanup, pty.PtySys,
     terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys
 } fails { std.sys.IoError } {
@@ -110,6 +110,15 @@ priv fn run_deck(file: str, cfg: Config) -> u8 needs {
     }
     app.tests = TestsView.new(go_dir)
     app.hooks = HooksView.new(cfg.webhook)
+    let db_url = if cfg.db_env is .Some(name) { std.sys.Env.var(name) ?? "" } else { "" }
+    if cfg.db_env is .Some(name) {
+        app.db = DbView { env: name.clone() }
+        if db_url.is_empty() {
+            app.db.down = "環境変数 $name がありません。devdeck を起動する前に設定してください"
+        } else {
+            app.db.label = try { db_label(db_config(db_url)?) } catch { ConfigError { .. } => name.clone() }
+        }
+    }
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
     let ui_waker = wake.waker()
@@ -156,6 +165,7 @@ priv fn run_deck(file: str, cfg: Config) -> u8 needs {
             extra.push(fork { hook_server(port, hooks, auto, stop, replays, inbox, ui_waker) })
             if hook_to.1 != 0 { extra.push(fork { replay_worker(hooks, hook_to, replays, inbox, ui_waker) }) }
         }
+        if !db_url.is_empty() { extra.push(fork { watch_db(db_url, stop, inbox, ui_waker) }) }
         let status = tui.run(
             mut rt, mut app, config, wake, inbox,
             { mut a, mut v =>

@@ -1,0 +1,249 @@
+/// DB のタブ。左にロック待ちと実行中のクエリ、右に選んだ接続の詳しい内容を出す。
+namespace devdeck
+
+/// 左の1行。
+@derive(Copy, Eq, Show)
+priv enum DbLine {
+    Locks,
+    Lock(LockLine),
+    Queries,
+    Query(u64),
+}
+
+pub struct DbView {
+    /// 設定した環境変数の名前。空なら使わない。
+    pub env: str,
+    /// 接続先。パスワードは含まない。
+    pub label: str = "",
+    pub rows: Vec<DbRow> = [],
+    pub locks: Vec<LockLine> = [],
+    /// 選んでいる接続。0 なら先頭。
+    pub sel: u64 = 0,
+    /// ロック待ちの側で選んだか。同じ接続が両方に出るため。
+    pub in_locks: bool = false,
+    /// 一度でも読めたか。
+    pub ever: bool = false,
+    /// 最後に読めた時刻。
+    pub ok_ns: u64 = 0,
+    /// 読めない理由。空なら動いている。
+    pub down: str = "",
+    /// 次に試す時刻。0 なら試さない。
+    pub retry_at: u64 = 0,
+    pub at: Pos = Pos { top: 0, follow: false },
+    pub list_top: u64 = 0,
+    priv lines: Vec<str> = [],
+}
+
+pub fn DbView.apply(mut d: DbView, move msg: DbMsg) {
+    match move msg {
+        .Rows { rows, at_ns } => {
+            d.rows = rows
+            // 経過時間の長い順。
+            d.rows.sort_by({ a, b => if b.query_ms != a.query_ms { b.query_ms.cmp(a.query_ms) } else { a.pid.cmp(b.pid) } })
+            d.locks = lock_tree(d.rows)
+            d.ever = true
+            d.ok_ns = at_ns
+            d.down = ""
+        }
+        .Down { why, retry_at } => { d.down = why; d.retry_at = retry_at }
+        .Refused(why) => { d.down = why; d.retry_at = 0 }
+    }
+}
+
+/// 待っている接続の数。
+pub fn DbView.waiting(d: DbView) -> u64 {
+    let n: u64 = 0
+    for r in d.rows { if !r.blocked_by.is_empty() { n += 1 } }
+    n
+}
+
+pub fn DbView.badge(d: DbView) -> str {
+    let n = d.waiting()
+    if n > 0 { "✕$n" } else if !d.down.is_empty() { "?" } else { "" }
+}
+
+priv fn is_running(r: DbRow) -> bool { r.hidden || r.state == "active" || r.state == "fastpath function call" }
+
+priv fn DbView.all_lines(d: DbView) -> Vec<DbLine> {
+    let out: Vec<DbLine> = [.Locks]
+    for l in d.locks { out.push(.Lock(l)) }
+    out.push(.Queries)
+    for r in d.rows { if is_running(r) { out.push(.Query(r.pid)) } }
+    out
+}
+
+/// 選べる行なら、その接続。
+priv fn line_pid(l: DbLine) -> Option<(u64, bool)> {
+    match l {
+        .Lock(x) => .Some((x.pid, true)),
+        .Query(pid) => .Some((pid, false)),
+        _ => .None,
+    }
+}
+
+/// 選んでいる行。見つからなければ、選べる最初の行。
+priv fn DbView.line_of(d: DbView, lines: Vec<DbLine>) -> Option<u64> {
+    let first: Option<u64> = .None
+    let other: Option<u64> = .None
+    for i in 0..lines.len() {
+        if line_pid(lines[i]) is .Some(p) {
+            if first is .None { first = .Some(i) }
+            if p.0 == d.sel && p.1 == d.in_locks { return .Some(i) }
+            if p.0 == d.sel { other = .Some(i) }
+        }
+    }
+    if other is .Some(_) { other } else { first }
+}
+
+pub fn DbView.pick(mut d: DbView, pid: u64, in_locks: bool) {
+    if d.sel != pid { d.at = Pos { top: 0, follow: false } }
+    d.sel = pid
+    d.in_locks = in_locks
+}
+
+pub fn DbView.move_by(mut d: DbView, down: bool) {
+    let lines = d.all_lines()
+    if d.line_of(lines) is .Some(k) {
+        let n = lines.len()
+        let i = k
+        for _ in 0..n {
+            i = if down { (i + 1) % n } else { (i + n - 1) % n }
+            // 同じ接続が木の中に2度出ることがある。2度目は飛ばす。
+            if lines[i] is .Lock(x) && x.again { continue }
+            if line_pid(lines[i]) is .Some(p) { d.pick(p.0, p.1); return }
+        }
+    }
+}
+
+pub fn DbView.scroll(mut d: DbView, delta: i64, rows: u64) { d.at = scroll_pos(d.at, delta, 0, d.lines.len(), rows) }
+
+pub fn state_text(r: DbRow) -> str {
+    if r.hidden { return "権限なし" }
+    match r.state {
+        "active" => if r.blocked_by.is_empty() { "実行中" } else { "ロック待ち" },
+        "idle in transaction" => "トランザクション中で待機",
+        "idle in transaction (aborted)" => "失敗したトランザクション中",
+        "idle" => "待機",
+        _ => r.state.clone(),
+    }
+}
+
+/// 改行を空白にして、1行にする。
+priv fn one_line(s: str) -> str {
+    let out = ""
+    for w in s.split_whitespace() { if !out.is_empty() { out.push(" ") }; out.push(w) }
+    out
+}
+
+pub fn ms_text(ms: u64) -> str { if ms < 60_000 { millis_text(ms) } else { uptime_text(ms * 1_000_000) } }
+
+priv fn DbView.row(d: DbView, pid: u64) -> Option<DbRow> {
+    for r in d.rows { if r.pid == pid { return .Some(r.clone()) } }
+    .None
+}
+
+priv fn DbView.build(mut d: DbView, pid: u64, width: u64) {
+    let out: Vec<str> = []
+    if d.row(pid) is .Some(r) {
+        out.push("PID $pid  ${state_text(r)}")
+        wrap_line("利用者 ${r.user}  アプリ ${if r.app.is_empty() { "-" } else { r.app }}", width, mut out)
+        if r.state == "active" { out.push("クエリの経過 ${ms_text(r.query_ms)}") }
+        if r.xact_ms is .Some(x) { out.push("トランザクションの経過 ${ms_text(x)}") }
+        if !r.blocked_by.is_empty() {
+            let who = ""
+            for p in r.blocked_by { if !who.is_empty() { who.push(", ") }; who.push("$p") }
+            wrap_line("待っている相手 PID $who", width, mut out)
+        }
+        out.push("")
+        if r.hidden {
+            wrap_line("権限が足りず、クエリの内容は見えません。pg_read_all_stats か pg_monitor のロールが必要です。", width, mut out)
+        } else {
+            if r.state != "active" { out.push("最後のクエリ") }
+            for line in std.text.lines(r.query) { wrap_line(line, width, mut out) }
+        }
+    } else if pid == 0 {
+        out.push("準備したトランザクション（PREPARE TRANSACTION）が、ロックを持ったままです。")
+    } else {
+        out.push("PID $pid")
+        wrap_line("別のDBの接続か、もう終わった接続です。詳しい内容はわかりません。", width, mut out)
+    }
+    d.lines = out
+}
+
+priv fn draw_line(d: DbView, l: DbLine, on: bool, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    match l {
+        .Locks => {
+            let n = d.waiting()
+            v.text(if n == 0 { "ロック待ちはありません" } else { "ロック待ち ${n}件" }, height: .fixed(1), width: .Fill, bold: true,
+                foreground: if n == 0 { th.quiet.foreground } else { th.danger.foreground })
+        }
+        .Queries => v.text("実行中のクエリ", height: .fixed(1), width: .Fill, bold: true, foreground: th.title.foreground),
+        .Lock(x) => {
+            let pad = ""
+            for _ in 0..x.depth { pad.push("  ") }
+            let mark = if x.root { "● 原因 " } else if x.depth > 0 { "└ " } else { "↻ 循環 " }
+            let text = if x.again { "（上に表示）" } else if d.row(x.pid) is .Some(r) { "${state_text(r)}  ${one_line(r.query)}" } else { "詳細なし" }
+            v.text("$pad$mark${x.pid}", height: .fixed(1), bold: x.root, foreground: if x.root { th.danger.foreground } else { th.warn.foreground })
+            v.text(text, height: .fixed(1), width: .Fill, foreground: th.text.foreground)
+        }
+        .Query(pid) => {
+            if d.row(pid) is .Some(r) {
+                v.text("${pid}", height: .fixed(1), width: .fixed(7), foreground: th.accent.foreground)
+                v.text(if r.hidden { "-" } else { ms_text(r.query_ms) }, height: .fixed(1), width: .fixed(7), foreground: th.warn.foreground)
+                v.text("${r.user}/${if r.app.is_empty() { "-" } else { r.app }}", height: .fixed(1), width: .fixed(16), foreground: th.quiet.foreground)
+                v.text("${state_text(r)}  ${if r.hidden { "" } else { one_line(r.query) }}", height: .fixed(1), width: .Fill, bold: on, foreground: th.text.foreground)
+            }
+        }
+    }
+}
+
+pub fn DbView.draw(mut d: DbView, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let now = v.now()
+    let rows = v.height().to_u64().saturating_sub(3)
+    let cols = v.width().to_u64()
+    let width = std.num.max<u64>(cols * 60 / 100, 16)
+    let lines = d.all_lines()
+    let at = d.line_of(lines)
+    let sel: Option<(u64, bool)> = if at is .Some(k) { line_pid(lines[k]) } else { .None }
+    if sel is .Some(p) { d.build(p.0, cols.saturating_sub(width + 3)) } else { d.lines = [] }
+    d.list_top = std.num.min<u64>(d.list_top, lines.len().saturating_sub(rows))
+    if at is .Some(k) {
+        if k < d.list_top || k <= 1 { d.list_top = if k <= 1 { 0 } else { k } }
+        if rows > 0 && k >= d.list_top + rows { d.list_top = k - rows + 1 }
+    }
+    v.col(width: .Fill, height: .Fill) { v =>
+        v.row(width: .Fill, height: .fixed(1), gap: 2, padding: .x(1)) { v =>
+            if d.down.is_empty() {
+                v.text(if d.ever { "${d.label}  2秒ごとに更新" } else { "${d.label} に接続中" }, width: .Fill, height: .fixed(1), foreground: th.quiet.foreground)
+            } else {
+                let when = if d.ever { "更新停止（最後は${ms_text(now.saturating_sub(d.ok_ns) / 1_000_000)}前）" } else { "接続できません" }
+                let next = if d.retry_at == 0 { "" } else { "  再接続まで ${secs_left(d.retry_at, now)}s" }
+                v.text("$when: ${d.down}$next", width: .Fill, height: .fixed(1), foreground: th.danger.foreground)
+            }
+        }
+        v.row(width: .Fill, height: .Fill) { v =>
+            v.col_keyed("db", width: .fixed(width.to_u16()), height: .Fill, clip: true) { v =>
+                if d.ever {
+                    for k in d.list_top..std.num.min<u64>(d.list_top + rows, lines.len()) {
+                        let on = at is .Some(s) && s == k
+                        v.indexed(k) { v =>
+                            v.row_keyed("line", width: .Fill, height: .fixed(1), gap: 1, padding: .x(1), selected: on,
+                                background: if on { th.selected } else { ui.tokens.PackedColor.default() }) { v => draw_line(d, lines[k], on, mut v) }
+                            if line_pid(lines[k]) is .Some(p) { v.on_click(.PickDb { pid: p.0, in_locks: p.1 }) }
+                        }
+                    }
+                }
+            }
+            v.divider(axis: .Vertical, foreground: th.border)
+            v.col_keyed("db-detail", width: .Fill, height: .Fill, clip: true, padding: .x(1)) { v =>
+                if d.ever && sel is .None { v.text("実行中のクエリはありません", foreground: th.quiet.foreground) }
+                let top = pos_top(d.at, 0, d.lines.len(), rows)
+                for k in top..std.num.min<u64>(top + rows, d.lines.len()) {
+                    v.text(if d.lines[k].is_empty() { " " } else { d.lines[k] }, width: .Fill, height: .fixed(1), foreground: th.text.foreground)
+                }
+            }
+        }
+    }
+}

@@ -60,6 +60,8 @@ pub struct Config {
     /// Go のテストを動かすフォルダ。
     pub test_dir: Option<str> = .None,
     pub webhook: Option<HookSpec> = .None,
+    /// 監視するDBのURLを入れた環境変数の名前。
+    pub db_env: Option<str> = .None,
 }
 
 @derive(Show)
@@ -338,6 +340,23 @@ priv fn parse_webhook(v: toml.Value) -> HookSpec fails { ConfigError } {
     out
 }
 
+priv fn parse_db(v: toml.Value) -> str fails { ConfigError } {
+    let name = ""
+    match v {
+        .Table(entries) => {
+            for e in entries {
+                if e.key != "url_env" { fail bad("db.${e.key} は知らない項目です（使えるのは url_env）") }
+                name = want_str(e.value, "db.url_env")?
+            }
+        }
+        _ => fail bad("db は [db] の形で書いてください"),
+    }
+    if name.is_empty() { fail bad("db に url_env がありません") }
+    // URLを直接書くと、パスワードが設定ファイルに残る。
+    if name.contains(":") || name.contains("/") || name.contains("=") { fail bad("db.url_env にはURLではなく、URLを入れた環境変数の名前を書いてください") }
+    name
+}
+
 priv fn parse_log(v: toml.Value, base_dir: str) -> str fails { ConfigError } {
     let dir = ""
     match v {
@@ -380,8 +399,9 @@ pub fn parse_config(text: str, base_dir: str) -> Config fails { ConfigError } {
                     }
                     "log" => { cfg.log_dir = .Some(parse_log(e.value, base_dir)?) }
                     "webhook" => { cfg.webhook = .Some(parse_webhook(e.value)?) }
+                    "db" => { cfg.db_env = .Some(parse_db(e.value)?) }
                     "test" => { cfg.test_dir = .Some(parse_test(e.value, base_dir)?) }
-                    _ => fail bad("${e.key} は知らない項目です（使えるのは [[process]], [log], [test], [webhook]）"),
+                    _ => fail bad("${e.key} は知らない項目です（使えるのは [[process]], [log], [test], [webhook], [db]）"),
                 }
             }
         }

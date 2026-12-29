@@ -2,12 +2,12 @@
 namespace devdeck
 
 @derive(Copy, Eq, Show)
-pub enum Tab { Procs, Tests, Hooks }
+pub enum Tab { Procs, Tests, Hooks, Db }
 
-pub const TABS: [Tab; 3] = [Tab.Procs, Tab.Tests, Tab.Hooks]
+pub const TABS: [Tab; 4] = [Tab.Procs, Tab.Tests, Tab.Hooks, Tab.Db]
 
 pub fn Tab.title(t: Tab) -> str {
-    match t { .Procs => "プロセス", .Tests => "テスト", .Hooks => "Webhook" }
+    match t { .Procs => "プロセス", .Tests => "テスト", .Hooks => "Webhook", .Db => "DB" }
 }
 
 @derive(Copy, Eq, Show)
@@ -104,6 +104,7 @@ pub fn act_defs() -> Vec<ActDef> {
         def(.Go(.Procs), "1", "プロセスのタブ", [k('1')]),
         def(.Go(.Tests), "2", "テストのタブ", [k('2')]),
         def(.Go(.Hooks), "3", "Webhook のタブ", [k('3')]),
+        def(.Go(.Db), "4", "DB のタブ", [k('4')]),
         def(.Palette, "^p", "コマンドパレット", [ctrl('p')]),
         def(.Help, "?", "キー操作の一覧", [k('?')]),
         def(.Quit, "q ^c", "すべて止めて終了（2回で強制）", [k('q'), ctrl('c')]),
