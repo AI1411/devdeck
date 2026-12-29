@@ -1,0 +1,424 @@
+/// 起動の順番、停止、再起動、準備完了を決める部分。
+///
+/// どの関数も `needs` を持たない。時刻と起きたことを受け取り、次の状態と、行うこと（`Do`）を返すだけ。
+/// 本番の `supervisor`、`devdeck plan` の予行演習、`devdeck check` の検査が、同じ関数を使う。
+namespace devdeck
+
+/// 停止を頼んでから強制終了するまでの猶予。
+pub const STOP_GRACE_NS: u64 = 5_000_000_000
+
+/// 強制終了の後、プロセスグループが消えるのを待つ上限。
+priv const KILL_WAIT_NS: u64 = 1_000_000_000
+
+/// 準備完了を確かめる間隔。
+priv const PROBE_EVERY_NS: u64 = 500_000_000
+
+/// 自動の再起動をやめるまでの連続回数と、待ち時間の上限。
+pub const RETRY_LIMIT: u32 = 10
+priv const RETRY_MAX_SECS: u64 = 30
+
+/// これだけ動き続けたら、失敗の回数を数え直す。
+priv const RETRY_RESET_NS: u64 = 60_000_000_000
+
+/// 裏側のタスクへの指示。番号は設定ファイルに書かれた順。
+@derive(Copy, Eq, Show)
+pub enum Cmd {
+    /// 止まっている依存先も起動する。
+    Start(u64),
+    Stop(u64),
+    Restart(u64),
+    StartAll,
+    /// 依存している側から順に止める。
+    StopAll,
+    RestartAll,
+    /// 監視しているファイルが変わった。
+    Reload(u64),
+    /// 準備完了を確かめた結果。
+    Probed { proc: u64, gen: u64, ok: bool },
+    Resize { rows: u16, cols: u16 },
+    /// すべて止めて終わる。
+    Shutdown,
+    /// 猶予を待たずに強制終了して終わる。
+    Kill,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Phase {
+    Stopped,
+    /// 依存先の準備を待っている。
+    Waiting { on: u64 },
+    /// 動いているが、まだ準備完了ではない。
+    Starting { pid: u32 },
+    Running { pid: u32 },
+    /// 動いているが、時間内に準備完了にならなかった。
+    Unready { pid: u32 },
+    Stopping { pid: u32 },
+    /// 自分で終わった。
+    Exited { code: u32 },
+    /// シグナルで落ちた。
+    Crashed { signal: u32 },
+    /// 自動の再起動を待っている。
+    Retrying { at_ns: u64 },
+    /// 起動できなかった。
+    Failed,
+}
+
+/// プロセスの終わり方。
+@derive(Copy, Eq, Hash, Show)
+pub enum Outcome { Code(u32), Signal(u32), Unknown }
+
+/// 外側が行うこと。並んだ順に行う。
+pub enum Do {
+    /// プロセスグループに終了を頼む。
+    Term(u64),
+    /// プロセスグループを強制終了する。
+    Kill(u64),
+    /// 準備完了を確かめ、結果を `Cmd.Probed` で返す。
+    Probe(u64),
+    Say { proc: u64, text: str },
+    Show { proc: u64, phase: Phase },
+}
+
+/// 1プロセス分の状態。
+@derive(Eq, Hash, Show)
+pub struct Ctl {
+    /// 知らせてある状態。
+    pub phase: Phase = .Stopped,
+    pub pid: u32 = 0,
+    /// 起動してから、片付け終わるまで。
+    pub live: bool = false,
+    /// 親は終わったが、子孫か出力が残っている。
+    pub ended: bool = false,
+    pub stopping: bool = false,
+    pub restart: bool = false,
+    /// 依存先の準備ができしだい起動する。
+    pub wanted: bool = false,
+    /// 依存している側が止まりしだい停止する。
+    pub stop_wanted: bool = false,
+    pub gen: u64 = 0,
+    pub ready: bool = false,
+    pub unready: bool = false,
+    pub probing: bool = false,
+    pub fails: u32 = 0,
+    // 以下は時刻。使っていないときは 0。
+    pub started_at: u64 = 0,
+    pub ready_deadline: u64 = 0,
+    pub next_probe: u64 = 0,
+    pub retry_at: u64 = 0,
+    pub kill_at: u64 = 0,
+    pub give_up_at: u64 = 0,
+}
+
+@derive(Eq, Hash, Show)
+pub struct Core {
+    pub slots: Vec<Ctl>,
+    pub quitting: bool = false,
+    pub retry_limit: u32 = RETRY_LIMIT,
+}
+
+pub fn Core.new(n: u64) -> Core {
+    let slots: Vec<Ctl> = []
+    for _ in 0..n { slots.push(Ctl {}) }
+    Core { slots }
+}
+
+priv fn say(mut out: Vec<Do>, i: u64, text: str) { out.push(.Say { proc: i, text: text.clone() }) }
+
+priv fn Core.show(mut c: Core, i: u64, phase: Phase, mut out: Vec<Do>) {
+    if c.slots[i].phase == phase { return }
+    c.slots[i].phase = phase
+    out.push(.Show { proc: i, phase })
+}
+
+/// `autostart` のものを起動の対象にする。
+pub fn Core.begin(mut c: Core, specs: Vec<ProcSpec>, now: u64) {
+    for i in 0..specs.len() { if specs[i].autostart { c.want_start(specs, i, now) } }
+}
+
+/// `i` を起動の対象にする。止まっている依存先も対象にする。
+priv fn Core.want_start(mut c: Core, specs: Vec<ProcSpec>, i: u64, now: u64) {
+    if c.slots[i].live {
+        if c.slots[i].stopping { c.slots[i].restart = true }
+        c.slots[i].stop_wanted = false
+        return
+    }
+    if c.slots[i].wanted { return }
+    c.slots[i].wanted = true
+    c.slots[i].fails = 0
+    c.slots[i].retry_at = 0
+    c.slots[i].ready = false
+    for d in specs[i].deps {
+        if c.slots[d].unready {
+            // もう一度待つ。
+            c.slots[d].unready = false
+            c.slots[d].ready_deadline = now + specs[d].ready_timeout_ns
+        }
+        if !c.slots[d].ready { c.want_start(specs, d, now) }
+    }
+}
+
+priv enum DepState {
+    Ready,
+    Wait(u64),
+    /// 待っても準備完了にならない。
+    Dead { dep: u64, why: str },
+}
+
+priv fn Core.dep_state(c: Core, specs: Vec<ProcSpec>, i: u64) -> DepState {
+    let wait: Option<u64> = .None
+    for d in specs[i].deps {
+        let s = c.slots[d]
+        if s.ready && !s.stopping && !s.stop_wanted { continue }
+        if s.unready { return .Dead { dep: d, why: "が時間内に準備完了にならなかった" } }
+        let coming = s.live && (!s.stopping || s.restart)
+        if !coming && !s.wanted && s.retry_at == 0 { return .Dead { dep: d, why: "が動いていない" } }
+        if wait is .None { wait = .Some(d) }
+    }
+    match wait { .Some(d) => .Wait(d), .None => .Ready }
+}
+
+/// 次に起動するもの。起動した側は、結果を `spawned` か `spawn_failed` で知らせてから、もう一度聞く。
+pub fn Core.next_launch(mut c: Core, specs: Vec<ProcSpec>, mut out: Vec<Do>) -> Option<u64> {
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..c.slots.len() {
+            if !c.slots[i].wanted { continue }
+            if c.quitting { c.slots[i].wanted = false; continue }
+            match c.dep_state(specs, i) {
+                .Ready => { c.slots[i].wanted = false; return .Some(i) }
+                .Wait(d) => c.show(i, .Waiting { on: d }, mut out),
+                .Dead { dep, why } => {
+                    c.slots[i].wanted = false
+                    say(mut out, i, "${specs[dep].name} ${why}ため、起動しません")
+                    c.show(i, .Failed, mut out)
+                    changed = true
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn Core.spawned(mut c: Core, specs: Vec<ProcSpec>, i: u64, pid: u32, now: u64, mut out: Vec<Do>) {
+    let ready = specs[i].ready is .Started
+    let old = c.slots[i].clone()
+    c.slots[i] = Ctl {
+        phase: old.phase, pid, live: true, gen: old.gen + 1, fails: old.fails, ready,
+        started_at: now, ready_deadline: now + specs[i].ready_timeout_ns, next_probe: now,
+    }
+    say(mut out, i, "起動: ${specs[i].command}")
+    c.show(i, if ready { .Running { pid } } else { .Starting { pid } }, mut out)
+}
+
+pub fn Core.spawn_failed(mut c: Core, i: u64, why: str, mut out: Vec<Do>) {
+    say(mut out, i, "起動できません: $why")
+    c.show(i, .Failed, mut out)
+}
+
+priv fn Core.begin_stop(mut c: Core, i: u64, now: u64, mut out: Vec<Do>) {
+    c.slots[i].stop_wanted = false
+    if !c.slots[i].live || c.slots[i].stopping { return }
+    c.slots[i].stopping = true
+    c.slots[i].kill_at = now + STOP_GRACE_NS
+    out.push(.Term(i))
+    c.show(i, .Stopping { pid: c.slots[i].pid }, mut out)
+}
+
+/// 停止を頼む。`in_order` なら、依存している側が止まるのを待つ。
+priv fn Core.request_stop(mut c: Core, i: u64, now: u64, in_order: bool, mut out: Vec<Do>) {
+    c.slots[i].restart = false
+    if c.slots[i].live {
+        if in_order && !c.slots[i].stopping { c.slots[i].stop_wanted = true } else { c.begin_stop(i, now, mut out) }
+        return
+    }
+    let pending = c.slots[i].wanted || c.slots[i].retry_at != 0
+    c.slots[i].wanted = false
+    c.slots[i].retry_at = 0
+    if pending {
+        say(mut out, i, "起動の予約を取り消しました")
+        c.show(i, .Stopped, mut out)
+    }
+}
+
+/// 依存している側がすべて止まったものから停止する。
+pub fn Core.run_stops(mut c: Core, specs: Vec<ProcSpec>, now: u64, mut out: Vec<Do>) {
+    for i in 0..c.slots.len() {
+        if !c.slots[i].stop_wanted { continue }
+        let blocked = false
+        for j in 0..c.slots.len() {
+            let s = c.slots[j]
+            if s.live && (s.stop_wanted || s.stopping) && specs[j].deps.contains(i) { blocked = true }
+        }
+        if !blocked { c.begin_stop(i, now, mut out) }
+    }
+}
+
+pub fn Core.mark_ready(mut c: Core, i: u64, mut out: Vec<Do>) {
+    if c.slots[i].ready || c.slots[i].stopping || !c.slots[i].live { return }
+    c.slots[i].ready = true
+    c.slots[i].unready = false
+    say(mut out, i, "準備完了")
+    c.show(i, .Running { pid: c.slots[i].pid }, mut out)
+}
+
+/// 親が終わった。`orphans` は、まだ子孫が残っているか。
+pub fn Core.parent_ended(mut c: Core, i: u64, orphans: bool, now: u64, mut out: Vec<Do>) {
+    c.slots[i].ended = true
+    if c.slots[i].stopping || !orphans { return }
+    // 親だけ先に終わった。残りがポートをつかんだままにならないよう片付ける。
+    say(mut out, i, "残っている子プロセスを終了します")
+    out.push(.Term(i))
+    c.slots[i].kill_at = now + STOP_GRACE_NS
+}
+
+/// 停止の猶予が切れていれば、強制終了に進む。
+pub fn Core.check_grace(mut c: Core, i: u64, now: u64, mut out: Vec<Do>) {
+    if c.slots[i].kill_at == 0 || now < c.slots[i].kill_at { return }
+    say(mut out, i, "終わらないため強制終了します")
+    out.push(.Kill(i))
+    c.slots[i].kill_at = 0
+    c.slots[i].give_up_at = now + KILL_WAIT_NS
+}
+
+/// 消えるのを待つのをやめてよいか。
+pub fn Core.given_up(c: Core, i: u64, now: u64) -> bool { c.slots[i].give_up_at != 0 && now >= c.slots[i].give_up_at }
+
+/// 準備完了の確認を頼み、時間切れを調べる。
+priv fn Core.check_ready(mut c: Core, specs: Vec<ProcSpec>, i: u64, now: u64, mut out: Vec<Do>) {
+    let s = c.slots[i].clone()
+    if !s.live || s.ready || s.unready || s.stopping { return }
+    if now >= s.ready_deadline {
+        c.slots[i].unready = true
+        say(mut out, i, "${specs[i].ready_timeout_ns / 1_000_000_000} 秒待ちましたが、準備完了になりません")
+        c.show(i, .Unready { pid: s.pid }, mut out)
+        return
+    }
+    if s.probing || now < s.next_probe { return }
+    if (specs[i].ready is .Port(_)) || (specs[i].ready is .Http { .. }) || (specs[i].ready is .Command(_)) {
+        c.slots[i].probing = true
+        out.push(.Probe(i))
+    }
+}
+
+/// 時刻が来たことを反映する。
+pub fn Core.tick(mut c: Core, specs: Vec<ProcSpec>, i: u64, now: u64, mut out: Vec<Do>) {
+    c.check_ready(specs, i, now, mut out)
+    if c.slots[i].retry_at != 0 && now >= c.slots[i].retry_at {
+        c.slots[i].retry_at = 0
+        c.slots[i].wanted = true
+    }
+}
+
+/// 片付けが終わった。次に起動するかどうかを決める。
+pub fn Core.finished(mut c: Core, specs: Vec<ProcSpec>, i: u64, how: Outcome, now: u64, mut out: Vec<Do>) {
+    let asked = c.slots[i].stopping
+    let phase: Phase = match how {
+        .Unknown => .Stopped,
+        .Code(code) => if asked { .Stopped } else { .Exited { code } },
+        .Signal(signal) => if asked { .Stopped } else { .Crashed { signal } },
+    }
+    say(mut out, i, match phase {
+        .Exited { code } => "終了しました（コード $code）",
+        .Crashed { signal } => "シグナル $signal で終了しました",
+        _ => "停止しました",
+    })
+    let again = c.slots[i].restart && !c.quitting
+    // 自分が終わることを準備完了とするものだけ、終わった後も完了のままにする。
+    let completed = specs[i].ready is .Exit && !asked && phase == .Exited { code: 0 }
+    let old = c.slots[i].clone()
+    c.slots[i] = Ctl { phase: old.phase, gen: old.gen, fails: old.fails, started_at: old.started_at, wanted: old.wanted || again, ready: completed }
+    if completed { say(mut out, i, "準備完了") }
+    if again { return }
+    let bad = !(phase == .Exited { code: 0 })
+    let retry = !c.quitting && !asked && match specs[i].restart {
+        .Never => false,
+        .OnFailure => bad,
+        .Always => true,
+    }
+    if !retry {
+        c.show(i, phase, mut out)
+        return
+    }
+    if now.saturating_sub(old.started_at) >= RETRY_RESET_NS { c.slots[i].fails = 0 }
+    c.slots[i].fails += 1
+    let n = c.slots[i].fails
+    if n >= c.retry_limit {
+        say(mut out, i, "続けて $n 回終わったため、自動の再起動をやめました")
+        c.show(i, phase, mut out)
+        return
+    }
+    let secs = retry_delay_secs(n)
+    let at_ns = now + secs * 1_000_000_000
+    c.slots[i].retry_at = at_ns
+    say(mut out, i, "$secs 秒後に再起動します（$n 回目）")
+    c.show(i, .Retrying { at_ns }, mut out)
+}
+
+/// `n` 回目の失敗の後に待つ秒数。1、2、4…と延ばす。
+pub fn retry_delay_secs(n: u32) -> u64 {
+    let secs: u64 = 1
+    for _ in 1..n { secs = std.num.min<u64>(secs * 2, RETRY_MAX_SECS) }
+    secs
+}
+
+pub fn Core.command(mut c: Core, specs: Vec<ProcSpec>, cmd: Cmd, now: u64, mut out: Vec<Do>) {
+    let n = c.slots.len()
+    match cmd {
+        .Start(i) => { if i < n && !c.quitting { c.want_start(specs, i, now) } }
+        .StartAll => { if !c.quitting { for i in 0..n { c.want_start(specs, i, now) } } }
+        .Stop(i) => { if i < n { c.request_stop(i, now, false, mut out) } }
+        .StopAll => { for i in 0..n { c.request_stop(i, now, true, mut out) } }
+        .Restart(i) => {
+            if i >= n || c.quitting { return }
+            c.slots[i].fails = 0
+            if !c.slots[i].live {
+                c.want_start(specs, i, now)
+            } else {
+                c.begin_stop(i, now, mut out)
+                c.slots[i].restart = true
+            }
+        }
+        .RestartAll => {
+            if c.quitting { return }
+            for i in 0..n {
+                c.request_stop(i, now, true, mut out)
+                c.slots[i].fails = 0
+                if c.slots[i].live { c.slots[i].restart = true }
+            }
+            for i in 0..n { if !c.slots[i].live { c.want_start(specs, i, now) } }
+        }
+        .Reload(i) => {
+            if i >= n || c.quitting || c.slots[i].stopping || c.slots[i].stop_wanted { return }
+            // 手で止めたものと、まだ起動していないものは、そのままにする。
+            let p = c.slots[i].phase
+            if p == .Stopped || (p is .Waiting) { return }
+            say(mut out, i, "ファイルが変わったため再起動します")
+            c.command(specs, .Restart(i), now, mut out)
+        }
+        .Probed { proc: i, gen, ok } => {
+            if i >= n || c.slots[i].gen != gen { return }
+            c.slots[i].probing = false
+            c.slots[i].next_probe = now + PROBE_EVERY_NS
+            if ok { c.mark_ready(i, mut out) }
+        }
+        // 端末の大きさは、外側が変える。
+        .Resize { .. } => {}
+        .Shutdown => {
+            c.quitting = true
+            for i in 0..n { c.request_stop(i, now, true, mut out) }
+        }
+        .Kill => {
+            c.quitting = true
+            for i in 0..n {
+                c.request_stop(i, now, false, mut out)
+                if c.slots[i].kill_at != 0 { c.slots[i].kill_at = now }
+            }
+        }
+    }
+}
+
+pub fn Core.any_live(c: Core) -> bool {
+    for s in c.slots { if s.live { return true } }
+    false
+}
