@@ -116,8 +116,18 @@ tmux send-keys -t "$session" r
 expect "→501"
 [ "$(ls "$dir/.devdeck/webhooks" | wc -l)" -eq 1 ] || fail "Webhook が保存されていない"
 
+# 巻き戻し。過去の画面では操作が効かず、戻ると今の画面になる。
+tmux send-keys -t "$session" 1 b
+expect "◀ 巻き戻し"
+tmux send-keys -t "$session" "["
+expect "◀ 巻き戻し"
+tmux send-keys -t "$session" "}" S
+expect "◀ 巻き戻し"
+tmux send-keys -t "$session" Escape
+expect "3/5 稼働中"
+
 # stubborn は SIGTERM を無視するので、強制終了まで進む。
 tmux send-keys -t "$session" q
 expect "EXIT=0"
 [ "$(left)" = 0 ] || fail "終了した後に子プロセスが残っている"
-echo "ok: 起動順、画面の表示、停止、再起動、検索、監視、Go のテスト、Webhook、後始末"
+echo "ok: 起動順、画面の表示、停止、再起動、検索、監視、Go のテスト、Webhook、巻き戻し、後始末"

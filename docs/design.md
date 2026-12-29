@@ -40,6 +40,7 @@
 | `dbstat.blood` | PostgreSQL の読み取り、待ち関係の木、再接続 |
 | `dbview.blood` | DB のタブの描画と操作 |
 | `app.blood` | 画面の状態、タブ、描画、キー操作 |
+| `history.blood` / `deck.blood` | 届いた `Msg` の記録と過去の画面 / 今の画面と巻き戻しの切り替え |
 | `main.blood` | 引数の解釈と全体の組み立て |
 
 ## プロセスの状態
