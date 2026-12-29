@@ -103,6 +103,9 @@ expect "失敗 1" 900
 expect "smoke-output"
 go_test Log
 expect "成功 1  失敗 0" 900
+# 選んだテストの繰り返し。
+tmux send-keys -t "$session" F
+expect "200 回動かして、一度も失敗しませんでした" 900
 
 # Webhook の受信と再送。47123 の web は POST に 501 を返す。
 code=$(curl -s --noproxy 127.0.0.1 -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer smoke-secret' \
