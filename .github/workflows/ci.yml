@@ -43,6 +43,11 @@ jobs:
         run: command -v tmux || brew install tmux
       - run: blood check
       - run: blood lint
+      # macOS の実行環境には Go が入っていない。
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
       # 初回だけ、Go の標準ライブラリのビルドに時間がかかる。1件30秒の制限に入らないよう、先に済ませる。
       - name: Go のキャッシュを作る
         run: |
