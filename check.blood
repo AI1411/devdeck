@@ -1,0 +1,304 @@
+/// `devdeck check`: 起動の設定で起こりうる状態をすべて調べ、止まったままになる組み合わせを探す。
+///
+/// 本番と同じ `Core` の関数を、`pkg/verify` の探索で動かす。時刻は「どの待ち時間が先に切れてもよい」とみなすので、
+/// 実際の速さによらず成り立つ。自動の再起動は、回数の上限に達しないものとして調べる。
+namespace devdeck
+
+/// 1つのプロセスについて調べる状態の数の上限。
+pub const CHECK_STATES: u64 = 50_000
+
+/// 起こりうること。
+@derive(Copy, Eq, Hash, Show)
+priv enum Step {
+    Ready(u64),
+    Late(u64),
+    Exit { proc: u64, code: u32 },
+    Retry(u64),
+}
+
+/// 探すもの。
+@derive(Copy, Eq, Show)
+priv enum Goal {
+    /// 後から依存先の準備ができたのに、起動しないまま。
+    TooLate,
+    /// 依存先が終わったまま戻らないので、起動しない。
+    DepGone,
+    /// 起動を待っているのに、これ以上何も起きない。
+    Wedged,
+}
+
+priv struct Startup { specs: Vec<ProcSpec>, goal: Goal, target: u64 }
+
+/// 調べる間の「今」と、「まだ来ていない時刻」。どちらも状態を増やさないよう固定する。
+priv const CHECK_NOW: u64 = 1_000_000_000_000
+priv const CHECK_LATER: u64 = 2_000_000_000_000
+
+priv fn pending(at: u64) -> u64 { if at == 0 { 0 } else { CHECK_LATER } }
+
+/// 起動の後始末まで進め、時刻と番号を、比べられる形にそろえる。
+priv fn settle_core(mut c: Core, specs: Vec<ProcSpec>) {
+    let quiet: Vec<Do> = []
+    c.run_stops(specs, CHECK_NOW, mut quiet)
+    while c.next_launch(specs, mut quiet) is .Some(i) { c.spawned(specs, i, i.to_u32() + 1, CHECK_NOW, mut quiet) }
+    for i in 0..c.slots.len() {
+        c.slots[i].gen = 0
+        c.slots[i].fails = 0
+        c.slots[i].probing = false
+        c.slots[i].next_probe = 0
+        c.slots[i].started_at = if c.slots[i].live { CHECK_NOW } else { 0 }
+        c.slots[i].ready_deadline = if c.slots[i].live && !c.slots[i].ready && !c.slots[i].unready { CHECK_LATER } else { 0 }
+        c.slots[i].retry_at = pending(c.slots[i].retry_at)
+        if c.slots[i].phase is .Retrying { .. } { c.slots[i].phase = .Retrying { at_ns: CHECK_LATER } }
+    }
+}
+
+priv fn steps_of(specs: Vec<ProcSpec>, c: Core, mut out: Vec<Step>) {
+    for i in 0..specs.len() {
+        let s = c.slots[i]
+        if s.retry_at != 0 { out.push(.Retry(i)) }
+        if !s.live { continue }
+        if !s.ready && !(specs[i].ready is .Exit) { out.push(.Ready(i)) }
+        if !s.ready && !s.unready { out.push(.Late(i)) }
+        out.push(.Exit { proc: i, code: 0 })
+        out.push(.Exit { proc: i, code: 1 })
+    }
+}
+
+priv fn take_step(specs: Vec<ProcSpec>, from: Core, step: Step) -> Core {
+    let c = from.clone()
+    let quiet: Vec<Do> = []
+    match step {
+        .Ready(i) => c.mark_ready(i, mut quiet),
+        .Late(i) => { c.slots[i].ready_deadline = CHECK_NOW; c.tick(specs, i, CHECK_NOW, mut quiet) }
+        .Retry(i) => { c.slots[i].retry_at = CHECK_NOW; c.tick(specs, i, CHECK_NOW, mut quiet) }
+        .Exit { proc, code } => {
+            c.parent_ended(proc, false, CHECK_NOW, mut quiet)
+            c.finished(specs, proc, .Code(code), CHECK_NOW, mut quiet)
+        }
+    }
+    settle_core(mut c, specs)
+    c
+}
+
+/// `i` が起動しないまま止まっていて、依存先が `goal` のとおりか。
+priv fn reached(specs: Vec<ProcSpec>, c: Core, i: u64, goal: Goal) -> bool {
+    let s = c.slots[i]
+    match goal {
+        .Wedged => {
+            if !s.wanted { return false }
+            let left: Vec<Step> = []
+            steps_of(specs, c, mut left)
+            left.is_empty()
+        }
+        .TooLate => {
+            if s.phase != .Failed { return false }
+            for d in specs[i].deps { if !c.slots[d].ready { return false } }
+            true
+        }
+        .DepGone => {
+            if s.phase != .Failed { return false }
+            for d in specs[i].deps {
+                let t = c.slots[d]
+                if !t.live && !t.wanted && !t.ready && t.retry_at == 0 && t.phase != .Failed { return true }
+            }
+            false
+        }
+    }
+}
+
+impl verify.Model<Core, Step> for Startup {
+    fn init(m: Startup, mut out: Vec<Core>) {
+        let c = Core.new(m.specs.len())
+        // 上限に達しないものとして調べる。
+        c.retry_limit = std.u32.MAX
+        let quiet: Vec<Do> = []
+        c.command(m.specs, .Start(m.target), CHECK_NOW, mut quiet)
+        settle_core(mut c, m.specs)
+        out.push(move c)
+    }
+    fn actions(m: Startup, s: Core, mut out: Vec<Step>) { steps_of(m.specs, s, mut out) }
+    fn step(m: Startup, s: Core, a: Step) -> Option<Core> { .Some(take_step(m.specs, s, a)) }
+    fn check(m: Startup, s: Core, mut broken: Vec<verify.FailureId>) {
+        if reached(m.specs, s, m.target, m.goal) { broken.push(verify.FailureId.invariant("startup", .Custom("${m.goal}"))) }
+    }
+}
+
+@derive(Copy)
+pub enum Level { Error, Note }
+
+/// 見つかったこと。
+pub struct Finding {
+    pub level: Level,
+    pub title: str,
+    /// そこまでの手順。
+    pub steps: Vec<str> = [],
+    pub hint: str = "",
+}
+
+pub struct CheckReport {
+    pub findings: Vec<Finding>,
+    pub states: u64 = 0,
+    /// 上限まで調べても終わらなかったもの。
+    pub partial: Vec<str> = [],
+}
+
+/// `i` と、その依存先だけを、番号を振り直して取り出す。最後が `i`。
+priv fn with_deps(specs: Vec<ProcSpec>, i: u64) -> Vec<ProcSpec> {
+    let pick: Vec<u64> = []
+    let visit: Vec<u64> = [i]
+    while !visit.is_empty() {
+        let k = visit.pop() catch { std.NotFound { .. } => break }
+        if pick.contains(k) { continue }
+        pick.push(k)
+        for d in specs[k].deps { visit.push(d) }
+    }
+    pick.reverse()
+    // `i` は最初に入れたので、逆にすると最後になる。
+    let out: Vec<ProcSpec> = []
+    for k in pick {
+        let s = specs[k].clone()
+        s.deps = []
+        for d in specs[k].deps { for n in 0..pick.len() { if pick[n] == d { s.deps.push(n) } } }
+        out.push(move s)
+    }
+    out
+}
+
+priv fn step_text(specs: Vec<ProcSpec>, s: Step) -> str {
+    match s {
+        .Ready(i) => "${specs[i].name} が準備完了になる",
+        .Late(i) => "${specs[i].name} の準備が ${specs[i].ready_timeout_ns / 1_000_000_000} 秒で間に合わない",
+        .Exit { proc, code } => if code == 0 { "${specs[proc].name} がコード 0 で終わる" } else { "${specs[proc].name} が異常終了する" },
+        .Retry(i) => "${specs[i].name} を自動で再起動する",
+    }
+}
+
+priv fn port_of(r: Ready) -> Option<u16> {
+    match r { .Port(p) => .Some(p), .Http { port, .. } => .Some(port), _ => .None }
+}
+
+/// 準備完了の確認が、別のものの返事で通ってしまう設定。
+priv fn port_findings(cfg: Config, mut out: Vec<Finding>) {
+    for i in 0..cfg.procs.len() {
+        let port = port_of(cfg.procs[i].ready) ?? 0
+        if port == 0 { continue }
+        for j in 0..i {
+            if port_of(cfg.procs[j].ready) is .Some(q) && q == port {
+                out.push(Finding {
+                    level: .Error, title: "${cfg.procs[j].name} と ${cfg.procs[i].name} が、同じポート $port で準備完了を確かめている",
+                    hint: "先に起動した側の返事で、もう一方も準備完了になります。ポートを分けてください",
+                })
+            }
+        }
+        if cfg.webhook is .Some(w) && w.port == port {
+            out.push(Finding {
+                level: .Error, title: "${cfg.procs[i].name} が、Webhook の受信と同じポート $port で準備完了を確かめている",
+                hint: "devdeck 自身の返事で準備完了になります。どちらかのポートを変えてください",
+            })
+        }
+    }
+}
+
+/// 同じ原因で起動しなくなるものをまとめる。
+priv struct Cause {
+    goal: Goal,
+    /// 原因になる依存先。
+    name: str,
+    victims: Vec<str>,
+    steps: Vec<str>,
+    hint: str,
+}
+
+priv fn add_cause(mut causes: Vec<Cause>, goal: Goal, specs: Vec<ProcSpec>, victim: str, acts: Vec<Step>) {
+    let from: u64 = specs.len() - 1
+    let code: u32 = 1
+    for a in acts {
+        if goal == Goal.TooLate && a is .Late(i) { from = i }
+        if goal == Goal.DepGone && a is .Exit { proc, code: c } { from = proc; code = c }
+    }
+    for k in 0..causes.len() {
+        if causes[k].goal == goal && causes[k].name == specs[from].name { causes[k].victims.push(victim.clone()); return }
+    }
+    let steps: Vec<str> = []
+    for a in acts { steps.push(step_text(specs, a)) }
+    let hint = match goal {
+        .Wedged => "devdeck の不具合の可能性があります。設定を添えて知らせてください",
+        .TooLate => "${specs[from].name} の ready に、余裕のある timeout を書いてください",
+        .DepGone => {
+            let mode = if code == 0 { "always" } else { "on-failure" }
+            if specs[from].ready is .Exit { mode = "on-failure" }
+            "${specs[from].name} に restart = \"$mode\" を書くと、起動し直すのを待ちます"
+        }
+    }
+    causes.push(Cause { goal, name: specs[from].name.clone(), victims: [victim.clone()], steps, hint })
+}
+
+priv fn Cause.finding(c: Cause) -> Finding {
+    let who = ""
+    for v in c.victims { if !who.is_empty() { who.push("、") }; who.push(v) }
+    Finding {
+        level: if c.goal == Goal.Wedged { .Error } else { .Note },
+        title: match c.goal {
+            .Wedged => "$who が起動を待ったまま、何も起きなくなる",
+            .DepGone => "${c.name} が先に終わると、$who は起動しないままになる",
+            .TooLate => "${c.name} の準備が遅れると、後で準備ができても $who は起動しない",
+        },
+        steps: c.steps.clone(), hint: c.hint.clone(),
+    }
+}
+
+pub fn check_config(cfg: Config, max_states: u64 = CHECK_STATES) -> CheckReport {
+    let out = CheckReport { findings: [] }
+    port_findings(cfg, mut out.findings)
+    let causes: Vec<Cause> = []
+    for i in 0..cfg.procs.len() {
+        if cfg.procs[i].deps.is_empty() { continue }
+        let name = cfg.procs[i].name.clone()
+        let part = with_deps(cfg.procs, i)
+        let target = part.len() - 1
+        let cut = false
+        for goal in [Goal.Wedged, Goal.DepGone, Goal.TooLate] {
+            let model = Startup { specs: part.clone(), goal, target }
+            let sp = verify.spec<Startup, Core, Step>(move model)
+            let found = sp.try_explore(.{ max_states: .Some(max_states) })
+            out.states += found.space.states_len()
+            match found.verdict {
+                .Violated { witness, .. } => {
+                    let acts: Vec<Step> = if witness is .Trace { steps: a, .. } { a.clone() } else { [] }
+                    add_cause(mut causes, goal, part, name, acts)
+                }
+                .Proved { .. } => {}
+                _ => { cut = true }
+            }
+        }
+        if cut { out.partial.push(name) }
+    }
+    for c in causes { out.findings.push(c.finding()) }
+    let alone = ""
+    for p in cfg.procs {
+        if p.restart == RestartMode.Never && !(p.ready is .Exit) { if !alone.is_empty() { alone.push("、") }; alone.push(p.name) }
+    }
+    if !alone.is_empty() { out.findings.push(Finding { level: .Note, title: "異常終了しても自動では再起動しない: $alone", hint: "再起動するなら restart = \"on-failure\" を書きます" }) }
+    out
+}
+
+/// 見つかったことを文章にする。
+pub fn CheckReport.text(r: CheckReport, source: str) -> str {
+    let out = ""
+    let errors: u64 = 0
+    for f in r.findings {
+        let mark = match f.level { .Error => { errors += 1; "✕" }, .Note => "・" }
+        out.push("$mark ${f.title}\n")
+        for k in 0..f.steps.len() { out.push("    ${k + 1}. ${f.steps[k]}\n") }
+        if !f.hint.is_empty() { out.push("    → ${f.hint}\n") }
+    }
+    if !out.is_empty() { out.push("\n") }
+    out.push("$source: 設定の誤り ${errors}件、知っておくこと ${r.findings.len() - errors}件（${r.states}通りの状態を調べました）\n")
+    for name in r.partial { out.push("$name は組み合わせが多いため、途中までしか調べていません\n") }
+    out
+}
+
+pub fn CheckReport.has_error(r: CheckReport) -> bool {
+    for f in r.findings { if f.level is .Error { return true } }
+    false
+}
