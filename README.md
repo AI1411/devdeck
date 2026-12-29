@@ -2,8 +2,6 @@
 
 開発用のプロセスとログを1画面で扱う端末ツールです。Bloodで書いています。
 
-> 開発中です。Homebrew での配布はまだです。
-
 `devdeck.toml` に普段使うコマンドを書いておくと、まとめて起動し、状態とログを切り替えて見られます。閉じると、起動したプロセスも止まります。
 
 ```text
@@ -17,13 +15,15 @@
 
 ## 使い方
 
-[Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) を入れて、ソースからビルドします。
+Apple Silicon の macOS 15 以降では、Homebrew で入れられます。
 
 ```sh
-blood build -o devdeck
-./devdeck            # ./devdeck.toml を読む
-./devdeck -f 別の.toml
+brew install ai1411/tap/devdeck
+devdeck              # ./devdeck.toml を読む
+devdeck -f 別の.toml
 ```
+
+ソースからビルドする場合は、[Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) を入れて `blood build -o devdeck` を実行します。
 
 ```toml
 [[process]]
@@ -140,7 +140,7 @@ url_env = "DATABASE_URL"                # PostgreSQL のURLを入れた環境変
 
 [要件定義](docs/requirements.md) · [詳細設計](docs/design.md) · [Issue 一覧](https://github.com/AI1411/devdeck/issues)
 
-P0 は初版、P1 は毎日使うための機能、P2〜P4 はテスト、Webhook、DB、P5 は記録と調査です。残っているのは、R07 の公開と Mac での手動確認です。
+P0 は初版、P1 は毎日使うための機能、P2〜P4 はテスト、Webhook、DB、P5 は記録と調査です。
 
 <a name="tasks"></a>
 
