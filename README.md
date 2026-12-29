@@ -72,6 +72,17 @@ watch = { paths = ["cmd", "internal"], ignore = ["**/*_test.go"] }
 - `restart` は1秒、2秒、4秒と間隔を延ばして（最大30秒）起動し直します。続けて10回終わったらやめます。60秒以上動けば数え直します。`s` で止めたものは起動しません。
 - `watch.paths` はフォルダで書きます。`.git`、`node_modules`、.gitignore の対象、`ignore` に書いたものは無視します。
 
+### 起動の前に確かめる
+
+```sh
+devdeck plan                            # 何も起動せずに、起動から終了までの流れを表示する
+devdeck plan --fail api@3               # 3秒後に api が落ちたら（@3 を省くと、起動のたびに落ちる）
+devdeck plan --slow db                  # db が準備完了にならなかったら
+devdeck check                           # 起こりうる状態をすべて調べる
+```
+
+`check` は、準備完了、時間切れ、終了がどの順で起きるかをすべて試し、起動しないままになるプロセスと、そこまでの手順を示します。設定の誤り（同じポートで準備完了を確かめているなど）があれば、終了コードは1です。どちらも、本番と同じ起動の判断を使います。`check` は、自動の再起動が10回の上限に達しないものとして調べます。
+
 ### ログ
 
 `/` で検索し、`n` と `N` で前後の一致へ移ります。`f` で一致した行だけの表示になり、もう一度押すと元の位置に戻ります。すべて小文字で入力すると、大文字と小文字を区別しません。
@@ -140,7 +151,7 @@ url_env = "DATABASE_URL"                # PostgreSQL のURLを入れた環境変
 
 [要件定義](docs/requirements.md) · [詳細設計](docs/design.md) · [Issue 一覧](https://github.com/AI1411/devdeck/issues)
 
-P0 は初版、P1 は毎日使うための機能、P2 以降はテスト、Webhook、DB です。残っているのは、R07 の Mac での手動確認です。
+P0 は初版、P1 は毎日使うための機能、P2〜P4 はテスト、Webhook、DB、P5 は記録と調査です。
 
 <a name="tasks"></a>
 
@@ -191,3 +202,16 @@ P0 は初版、P1 は毎日使うための機能、P2 以降はテスト、Webho
 | --- | --- | --- |
 | [R22](docs/requirements.md#r22) | [#22 PostgreSQLの実行中クエリを見る](https://github.com/AI1411/devdeck/issues/22) | R15 |
 | [R23](docs/requirements.md#r23) | [#23 ロック待ちの原因になっている接続を示す](https://github.com/AI1411/devdeck/issues/23) | R22 |
+
+### P5　第6段階 記録と調査
+
+| 要件 | タスク | 先行要件 |
+| --- | --- | --- |
+| [R24](docs/requirements.md#r24) | [#32 障害の瞬間まで巻き戻す](https://github.com/AI1411/devdeck/issues/32) | R05、R17、R20 |
+| [R25](docs/requirements.md#r25) | [#33 ブラウザで開ける障害レポートを書き出す](https://github.com/AI1411/devdeck/issues/33) | R24 |
+| [R26](docs/requirements.md#r26) | [#34 アプリが壊れる Webhook の最小の並びを探す](https://github.com/AI1411/devdeck/issues/34) | R21 |
+| [R27](docs/requirements.md#r27) | [#35 起動の設定を、起こりうる状態すべてで確かめる](https://github.com/AI1411/devdeck/issues/35) | R08、R09 |
+| [R28](docs/requirements.md#r28) | [#36 何も起動せずに、起動の流れを確かめる](https://github.com/AI1411/devdeck/issues/36) | R08、R09 |
+| [R29](docs/requirements.md#r29) | [#37 Lua でログの整形と集計を足す](https://github.com/AI1411/devdeck/issues/37) | R05、R15 |
+| [R30](docs/requirements.md#r30) | [#38 AI からログとテスト結果を読めるようにする](https://github.com/AI1411/devdeck/issues/38) | R15、R24 |
+| [R31](docs/requirements.md#r31) | [#39 ときどき失敗するテストを見つける](https://github.com/AI1411/devdeck/issues/39) | R17、R18 |
