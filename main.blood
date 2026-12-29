@@ -4,12 +4,20 @@ const VERSION: str = "0.1.0"
 
 const USAGE: str = """
 使い方: devdeck [-f ファイル]
+        devdeck check [-f ファイル]
+        devdeck plan [-f ファイル] [--fail 名前[@秒]] [--slow 名前]
 
 設定ファイル（既定は ./devdeck.toml）に書いた開発用プロセスを、1画面で動かします。
 
   -f, --file ファイル  使う設定ファイル
   -h, --help           この説明を表示する
   -V, --version        バージョンを表示する
+
+  check                起動の設定で起こりうる状態を調べ、止まったままになる組み合わせを示す
+  plan                 何も起動せずに、起動から終了までの流れを表示する
+    --fail 名前        起動のたびに異常終了したことにする
+    --fail 名前@秒     その時刻に一度だけ異常終了したことにする
+    --slow 名前        準備完了にならないことにする
 
 設定ファイルの例:
 
@@ -29,28 +37,74 @@ const USAGE: str = """
 
 pub enum Args {
     Run { file: str },
+    Check { file: str },
+    Plan { file: str, options: PlanOptions },
     Help,
     Version,
     Bad { msg: str },
 }
 
+/// `名前@秒` を分ける。`@秒` がなければ `.None`。
+priv fn split_moment(text: str) -> Option<(str, u64)> {
+    let at = text.rfind("@") ?? 0
+    if at == 0 { return .None }
+    let secs = std.num.parse_u64(text[at + 1..text.len()]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    // 1日より先は、書き間違いとみなす。
+    if secs > 86_400 { .None } else { .Some((text[0..at].clone(), secs * 1_000_000_000)) }
+}
+
 pub fn parse_args(args: Vec<str>) -> Args {
     let file = "devdeck.toml"
+    let verb = ""
+    let options = PlanOptions {}
     let i: u64 = 0
     while i < args.len() {
-        match args[i] {
+        let a = args[i].clone()
+        match a {
             "-h" | "--help" => return .Help,
             "-V" | "--version" => return .Version,
-            "-f" | "--file" => {
-                if i + 1 >= args.len() { return .Bad { msg: "${args[i]} の後にファイル名を書いてください" } }
-                file = args[i + 1].clone()
-                i += 1
+            "check" | "plan" => {
+                if i != 0 { return .Bad { msg: "$a は最初に書いてください" } }
+                verb = a
             }
-            _ => return .Bad { msg: "知らない引数です: ${args[i]}" },
+            "-f" | "--file" | "--fail" | "--slow" => {
+                let named = a == "--fail" || a == "--slow"
+                if named && verb != "plan" { return .Bad { msg: "$a は devdeck plan で使います" } }
+                if i + 1 >= args.len() { return .Bad { msg: "$a の後に${if named { "プロセスの名前" } else { "ファイル名" }}を書いてください" } }
+                i += 1
+                let value = args[i].clone()
+                if !named {
+                    file = value
+                } else if a == "--slow" {
+                    options.slow.push(value)
+                } else if split_moment(value) is .Some(at) {
+                    options.fail_at.push(at.clone())
+                } else {
+                    options.always_fail.push(value)
+                }
+            }
+            _ => return .Bad { msg: "知らない引数です: $a" },
         }
         i += 1
     }
-    .Run { file }
+    match verb {
+        "check" => .Check { file },
+        "plan" => .Plan { file, options },
+        _ => .Run { file },
+    }
+}
+
+/// `--fail` と `--slow` に書いた名前のうち、設定にないもの。
+priv fn unknown_name(specs: Vec<ProcSpec>, options: PlanOptions) -> Option<str> {
+    let names = options.always_fail.clone()
+    for n in options.slow { names.push(n.clone()) }
+    for f in options.fail_at { names.push(f.0.clone()) }
+    for n in names {
+        let found = false
+        for s in specs { if s.name == n { found = true } }
+        if !found { return .Some(n.clone()) }
+    }
+    .None
 }
 
 priv fn load(file: str) -> Config needs { std.sys.Fs } fails { ConfigError } {
@@ -60,6 +114,16 @@ priv fn load(file: str) -> Config needs { std.sys.Fs } fails { ConfigError } {
     }
     let dir = std.path.parent(file) catch { std.NotFound { .. } => "." }
     parse_config(text, if dir.is_empty() { "." } else { dir })?
+}
+
+/// 読めなければ、理由を標準エラーに出して `.None` を返す。
+priv fn load_or_tell(file: str) -> Option<Config> needs { std.sys.Fs, std.sys.Stdio } {
+    try { .Some(load(file)?) } catch {
+        ConfigError { msg } => {
+            std.sys.Stdio.eprintln("devdeck: $file: $msg\n設定の書き方は devdeck --help で確認できます")
+            .None
+        }
+    }
 }
 
 /// 画面に残っているログを `dir` に書き、そのパスを返す。
@@ -215,13 +279,25 @@ pub fn main() -> u8 {
                 std.sys.Stdio.eprintln("devdeck: $msg\n使い方は devdeck --help で確認できます")
                 2
             }
-            .Run { file } => {
-                let cfg = load(file) catch {
-                    ConfigError { msg } => {
-                        std.sys.Stdio.eprintln("devdeck: $file: $msg\n設定の書き方は devdeck --help で確認できます")
-                        return 2
-                    }
+            .Check { file } => {
+                let cfg = load_or_tell(file) ?? return 2
+                let report = check_config(cfg)
+                std.sys.Stdio.write_out(report.text(file)) catch { std.sys.IoError { .. } => return 1 }
+                if report.has_error() { 1 } else { 0 }
+            }
+            .Plan { file, options } => {
+                let cfg = load_or_tell(file) ?? return 2
+                if unknown_name(cfg.procs, options) is .Some(n) {
+                    std.sys.Stdio.eprintln("devdeck: $n という名前のプロセスは $file にありません")
+                    return 2
                 }
+                let text = "何も実行していません。準備完了と、終わるまでの時間は1秒とみなします。\n"
+                for line in plan_lines(cfg.procs, options) { text.push(line); text.push("\n") }
+                std.sys.Stdio.write_out(text) catch { std.sys.IoError { .. } => return 1 }
+                0
+            }
+            .Run { file } => {
+                let cfg = load_or_tell(file) ?? return 2
                 if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
                     std.sys.Stdio.eprintln("devdeck: 端末で直接実行してください（パイプやリダイレクトでは使えません）")
                     return 1

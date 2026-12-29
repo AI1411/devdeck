@@ -1,0 +1,131 @@
+/// `devdeck plan` と `devdeck check`。どちらもプロセスを動かさない。
+namespace devdeck
+
+priv fn stack() -> Config fails { ConfigError } {
+    parse_config("""
+[[process]]
+name = "db"
+command = "db"
+ready = { port = 5432 }
+restart = "always"
+
+[[process]]
+name = "migrate"
+command = "migrate"
+depends_on = ["db"]
+ready = { exit = true }
+restart = "on-failure"
+
+[[process]]
+name = "api"
+command = "api"
+depends_on = ["db", "migrate"]
+""", ".")?
+}
+
+priv fn joined(lines: Vec<str>) -> str {
+    let out = ""
+    for l in lines { out.push(l); out.push("\n") }
+    out
+}
+
+test "plans the start and stop order without running anything" {
+    let text = joined(plan_lines(stack()?.procs, PlanOptions {}))
+    assert text.trim() == """
+── 起動
+00:00.0  db       起動: db
+00:00.0  migrate  db の準備待ち
+00:00.0  api      db の準備待ち
+00:01.0  db       準備完了
+00:01.0  migrate  起動: migrate
+00:01.0  api      migrate の準備待ち
+00:02.0  migrate  終了しました（コード 0）
+00:02.0  migrate  準備完了
+00:02.0  api      起動: api
+── q で終了
+00:02.1  api      停止しました
+00:02.2  db       停止しました
+"""
+}
+
+test "plans restarts and what a failure does to the processes behind it" {
+    let slow = joined(plan_lines(stack()?.procs, PlanOptions { slow: ["db"] }))
+    assert slow.contains("01:00.0  db       60 秒待ちましたが、準備完了になりません")
+    assert slow.contains("01:00.0  api      db が時間内に準備完了にならなかったため、起動しません")
+    let once = joined(plan_lines(stack()?.procs, PlanOptions { fail_at: [("db", 5_000_000_000)] }))
+    assert once.contains("00:05.0  db       終了しました（コード 1）")
+    assert once.contains("00:06.0  db       起動: db")
+    let always = joined(plan_lines(stack()?.procs, PlanOptions { always_fail: ["migrate"] }))
+    assert always.contains("続けて 10 回終わったため、自動の再起動をやめました")
+    assert always.contains("api      migrate が動いていないため、起動しません")
+}
+
+test "finds the settings that leave a process down for good" {
+    let r = check_config(stack()?)
+    assert !r.has_error()
+    let text = r.text("x.toml")
+    // db も migrate も終われば起動し直すので、残るのは準備の遅れだけ。
+    assert text.contains("db の準備が遅れると、後で準備ができても migrate は起動しない")
+    assert text.contains("    1. db の準備が 60 秒で間に合わない\n    2. db が準備完了になる\n")
+    assert !text.contains("先に終わると")
+    let cfg = stack()?
+    cfg.procs[0].restart = .Never
+    let weak = check_config(cfg).text("x.toml")
+    assert weak.contains("db が先に終わると、migrate、api は起動しないままになる")
+    assert weak.contains("db に restart = \"always\" を書くと")
+}
+
+test "finds two processes that wait for the same port" {
+    let cfg = parse_config("""
+[[process]]
+name = "a"
+command = "a"
+ready = { port = 4000 }
+
+[[process]]
+name = "b"
+command = "b"
+ready = { http = "http://localhost:4000/health" }
+
+[webhook]
+port = 4000
+""", ".")?
+    let r = check_config(cfg)
+    assert r.has_error()
+    assert r.text("x.toml").contains("設定の誤り 3件")
+}
+
+test "says when it could not look at everything" {
+    let r = check_config(stack()?, 3)
+    assert r.text("x.toml").contains("途中までしか調べていません")
+}
+
+test "never reaches a state where a process waits for nothing" {
+    // 準備完了の決め方と再起動の組み合わせをすべて試す。
+    let kinds: Vec<Ready> = [Ready.Started, Ready.Port(1), Ready.Exit]
+    let modes = [RestartMode.Never, RestartMode.OnFailure, RestartMode.Always]
+    for a in kinds {
+        for b in kinds {
+            for m in modes {
+                for n in modes {
+                    let cfg = Config { base_dir: ".", procs: [
+                        ProcSpec { name: "a", command: "a", cwd: ".", ready: a.clone(), restart: m },
+                        ProcSpec { name: "b", command: "b", cwd: ".", ready: b.clone(), restart: n, deps: [0] },
+                        ProcSpec { name: "c", command: "c", cwd: ".", deps: [0, 1] },
+                    ] }
+                    let r = check_config(cfg)
+                    assert r.partial.is_empty()
+                    for f in r.findings { assert !f.title.contains("何も起きなくなる") }
+                }
+            }
+        }
+    }
+}
+
+test "reads the check and plan arguments" {
+    assert parse_args(["check", "-f", "a.toml"]) is .Check { file } && file == "a.toml"
+    let p = parse_args(["plan", "--fail", "api", "--fail", "db@3", "--slow", "web"])
+    assert p is .Plan { options, .. } && options.always_fail == ["api"] && options.fail_at == [("db", 3_000_000_000)] && options.slow == ["web"]
+    assert parse_args(["--fail", "api"]) is .Bad { .. }
+    assert parse_args(["-f", "a.toml", "check"]) is .Bad { .. }
+}
