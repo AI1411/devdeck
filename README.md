@@ -140,7 +140,7 @@ url_env = "DATABASE_URL"                # PostgreSQL のURLを入れた環境変
 
 [要件定義](docs/requirements.md) · [詳細設計](docs/design.md) · [Issue 一覧](https://github.com/AI1411/devdeck/issues)
 
-P0 は初版、P1 は毎日使うための機能、P2 以降はテスト、Webhook、DB です。残っているのは、R07 の公開と Mac での手動確認です。
+P0 は初版、P1 は毎日使うための機能、P2〜P4 はテスト、Webhook、DB、P5 は記録と調査です。残っているのは、R07 の公開と Mac での手動確認です。
 
 <a name="tasks"></a>
 
@@ -191,3 +191,16 @@ P0 は初版、P1 は毎日使うための機能、P2 以降はテスト、Webho
 | --- | --- | --- |
 | [R22](docs/requirements.md#r22) | [#22 PostgreSQLの実行中クエリを見る](https://github.com/AI1411/devdeck/issues/22) | R15 |
 | [R23](docs/requirements.md#r23) | [#23 ロック待ちの原因になっている接続を示す](https://github.com/AI1411/devdeck/issues/23) | R22 |
+
+### P5　第6段階 記録と調査
+
+| 要件 | タスク | 先行要件 |
+| --- | --- | --- |
+| [R24](docs/requirements.md#r24) | [#32 障害の瞬間まで巻き戻す](https://github.com/AI1411/devdeck/issues/32) | R05、R17、R20 |
+| [R25](docs/requirements.md#r25) | [#33 ブラウザで開ける障害レポートを書き出す](https://github.com/AI1411/devdeck/issues/33) | R24 |
+| [R26](docs/requirements.md#r26) | [#34 アプリが壊れる Webhook の最小の並びを探す](https://github.com/AI1411/devdeck/issues/34) | R21 |
+| [R27](docs/requirements.md#r27) | [#35 起動の設定を、起こりうる状態すべてで確かめる](https://github.com/AI1411/devdeck/issues/35) | R08、R09 |
+| [R28](docs/requirements.md#r28) | [#36 何も起動せずに、起動の流れを確かめる](https://github.com/AI1411/devdeck/issues/36) | R08、R09 |
+| [R29](docs/requirements.md#r29) | [#37 Lua でログの整形と集計を足す](https://github.com/AI1411/devdeck/issues/37) | R05、R15 |
+| [R30](docs/requirements.md#r30) | [#38 AI からログとテスト結果を読めるようにする](https://github.com/AI1411/devdeck/issues/38) | R15、R24 |
+| [R31](docs/requirements.md#r31) | [#39 ときどき失敗するテストを見つける](https://github.com/AI1411/devdeck/issues/39) | R17、R18 |
