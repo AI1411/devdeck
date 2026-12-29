@@ -44,6 +44,8 @@ dir = "gosrc"
 [webhook]
 port = 47124
 forward = "http://127.0.0.1:47123"
+
+[mcp]
 TOML
 mkdir "$dir/src" "$dir/gosrc"
 printf 'module example.com/smoke\n\ngo 1.21\n' >"$dir/gosrc/go.mod"
@@ -141,8 +143,24 @@ report=$(ls "$dir"/.devdeck/reports/*.html)
 ! grep -q smoke-secret "$report" || fail "伏せるヘッダーがレポートに残っている"
 node "$here/check-report.mjs" "$report" "巻き戻し" "smoke-output"
 
+# AI からの問い合わせ。読むだけで、Webhook の中身は出ない。
+ask() {
+    printf '%s\n' \
+        '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"smoke","version":"1"}}}' \
+        '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}" |
+        (cd "$dir" && "$bin" mcp)
+}
+ask devdeck_status '{}' | grep -q "web: 稼働中" || fail "MCP で状態を読めない"
+ask devdeck_logs '{"process":"step"}' | grep -q "step-done" || fail "MCP でログを読めない"
+ask devdeck_events '{}' >"$dir/events"
+grep -q "POST /hooks/pay" "$dir/events" || fail "MCP で出来事を読めない"
+! grep -q smoke-secret "$dir/events" || fail "MCP の答えに伏せる値が入っている"
+
 # stubborn は SIGTERM を無視するので、強制終了まで進む。
 tmux send-keys -t "$session" q
 expect "EXIT=0"
+[ ! -e "$dir/.devdeck/devdeck.sock" ] || fail "MCP のソケットが残っている"
+ask devdeck_status '{}' | grep -q "動いていません" || fail "止まっているときの MCP の答えがおかしい"
 [ "$(left)" = 0 ] || fail "終了した後に子プロセスが残っている"
-echo "ok: 起動順、画面の表示、停止、再起動、検索、監視、Go のテスト、Webhook、巻き戻し、レポート、後始末"
+echo "ok: 起動順、画面の表示、停止、再起動、検索、監視、Go のテスト、Webhook、巻き戻し、レポート、MCP、後始末"
