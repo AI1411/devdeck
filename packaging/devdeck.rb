@@ -1,8 +1,8 @@
-# AI1411/homebrew-tap に置く formula。リポジトリを公開するまでは tap に追加しない。
+# AI1411/homebrew-tap の Formula/devdeck.rb と同じ内容。CI で macOS への導入を確かめる。
 class Devdeck < Formula
   desc "Run development processes and read their logs in one terminal screen"
   homepage "https://github.com/AI1411/devdeck"
-  url "https://github.com/AI1411/devdeck.git", revision: "5f123e85949b6dff6ca2f30f8f86cb008d9f16f4"
+  url "https://github.com/AI1411/devdeck.git", revision: "d5618e4a45fd0bfaf2c077b499b2d8990f0dfd89"
   version "0.1.0"
 
   depends_on arch: :arm64
