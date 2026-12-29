@@ -1,0 +1,124 @@
+/// 外からの問い合わせに、今の状態から答える。`App` を読むだけで、`needs` も `mut` も持たない。
+namespace devdeck
+
+/// 読めるもの。変えるための指示は、この型では書けない。
+@derive(std.Json)
+pub enum Question {
+    Status,
+    /// `process` のログの後ろから `lines` 行。`contains` があれば、それを含む行だけから選ぶ。
+    Logs { process: str, lines: u64, contains: str },
+    FailedTests,
+    Events { count: u64 },
+}
+
+pub const ANSWER_LINES: u64 = 1000
+/// 1つの答えの大きさの上限。
+priv const ANSWER_BYTES: u64 = 256 * 1024
+
+/// `text` の後ろから、文字の途中で切れないように `max` バイトまで残す。
+priv fn last_part(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    let at = text.len() - max
+    while at < text.len() && !text.is_char_boundary(at) { at += 1 }
+    "（長いので、始めの ${at} バイトを省きました）\n${text[at..text.len()]}"
+}
+
+priv fn phase_words(p: Phase, name: (u64) -> str) -> str {
+    match p {
+        .Stopped => "停止",
+        .Waiting { on } => "${name(on)} の準備待ち",
+        .Starting { .. } => "起動中（準備完了の前）",
+        .Running { .. } => "稼働中",
+        .Unready { .. } => "稼働中（準備完了が時間内に確かめられなかった）",
+        .Stopping { .. } => "停止中",
+        .Exited { code } => "終了（コード $code）",
+        .Crashed { signal } => "終了（シグナル $signal）",
+        .Retrying { .. } => "異常終了し、再起動待ち",
+        .Failed => "起動できなかった",
+    }
+}
+
+priv fn status_answer(d: Deck) -> str {
+    let a = d.app
+    let out = "設定: ${a.source}\n"
+    for p in a.procs {
+        out.push("- ${p.name}: ${phase_words(p.phase) { i => if i < a.procs.len() { a.procs[i].name.clone() } else { "?" } }}")
+        if p.phase.is_live() { out.push("、起動から ${uptime_text(a.now.saturating_sub(p.since_ns))}") }
+        if p.ports is .Some(ports) { for n in ports { out.push("、ポート $n") } }
+        if p.usage is .Some(u) { out.push("、メモリ ${bytes_text(u.rss_kb * 1024)}") }
+        out.push("\n")
+    }
+    if a.has(.Tests) { out.push("テスト: ${if a.tests.running { "実行中" } else if a.tests.ever { a.tests.count_text() } else { "まだ実行していない" }}\n") }
+    if a.has(.Hooks) { out.push("Webhook: 保存 ${a.hooks.items.len()} 件\n") }
+    if a.has(.Db) { out.push("DB: ${if !a.db.down.is_empty() { "つながっていない" } else { "ロック待ち ${a.db.waiting()} 件" }}\n") }
+    out
+}
+
+priv fn logs_answer(d: Deck, process: str, lines: u64, contains: str) -> str fails { std.NotFound } {
+    for p in d.app.procs {
+        if p.name != process { continue }
+        let want = std.num.clamp<u64>(lines, 1, ANSWER_LINES)
+        let picked: Vec<str> = []
+        let n = p.log.end()
+        while n > p.log.first() && picked.len() < want {
+            n -= 1
+            let line = plain_text(p.log.line(n))
+            if contains.is_empty() || line.contains(contains) { picked.push(line) }
+        }
+        if picked.is_empty() { return if contains.is_empty() { "ログはまだありません" } else { "「$contains」を含む行はありません" } }
+        let out = ""
+        for k in 0..picked.len() { out.push(picked[picked.len() - 1 - k]); out.push("\n") }
+        return last_part(out, ANSWER_BYTES)
+    }
+    fail std.NotFound {}
+}
+
+priv fn tests_answer(d: Deck) -> str {
+    let t = d.app.tests
+    if t.dir.is_empty() { return "設定に [test] がないので、テストは動かしていません" }
+    if !t.ever { return "テストはまだ実行していません" }
+    let out = "${if t.running { "実行中。前回までの結果: " } else { "" }}${t.count_text()}\n"
+    if !t.tree.trouble.is_empty() { out.push("実行できませんでした: ${t.tree.trouble}\n") }
+    for n in t.tree.nodes {
+        if n.gone || !is_bad(n.own) { continue }
+        out.push("\n## ${n.pkg}${if n.name.is_empty() { "" } else { " ${n.name}" }}${if n.own == TestState.BuildFail { "（ビルド失敗）" } else { "" }}\n")
+        out.push(plain_log(n.output))
+    }
+    last_part(out, ANSWER_BYTES)
+}
+
+priv fn events_answer(d: Deck, count: u64) -> str {
+    let names = d.app.names()
+    let picked: Vec<str> = []
+    let n = d.history.end()
+    while n > d.history.dropped && picked.len() < std.num.clamp<u64>(count, 1, 200) {
+        n -= 1
+        if d.history.at(n) is .Some(m) {
+            // Webhook の URL の ? から後ろには、秘密の値が入ることがある。
+            let text: Option<str> = if m.msg is .Hook(.Arrived { item, .. }) {
+                .Some("Webhook を受信: ${item.method} ${item.target[0..item.target.find("?") ?? item.target.len()]}")
+            } else if event_of(m.msg, names) is .Some(e) { .Some(e.text.clone()) } else { .None }
+            if text is .Some(t) { picked.push("${d.clock_text(m.at)}  $t") }
+        }
+    }
+    if picked.is_empty() { return "出来事はまだありません" }
+    let out = ""
+    for k in 0..picked.len() { out.push(picked[picked.len() - 1 - k]); out.push("\n") }
+    out
+}
+
+/// 答え。`.Err` は、聞き方が正しくないときの説明。
+pub fn Deck.answer(d: Deck, q: Question) -> Result<str, str> {
+    match q {
+        .Status => .Ok(status_answer(d)),
+        .Logs { process, lines, contains } => try { .Ok(logs_answer(d, process, lines, contains)?) } catch {
+            std.NotFound { .. } => {
+                let names = ""
+                for n in d.app.names() { if !names.is_empty() { names.push(", ") }; names.push(n) }
+                .Err("$process という名前のプロセスはありません。あるのは: $names")
+            }
+        },
+        .FailedTests => .Ok(tests_answer(d)),
+        .Events { count } => .Ok(events_answer(d, count)),
+    }
+}

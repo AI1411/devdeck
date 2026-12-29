@@ -11,6 +11,8 @@ pub enum Ask {
     SaveLog(u64),
     Test(TestCmd),
     Replay(str),
+    /// 外からの質問への答え。
+    Tell(Answer),
     /// 壊れる並びを探す、やめる。
     Hook(HookCmd),
     /// 巻き戻しの表示に入る、または今に戻る。
@@ -158,6 +160,8 @@ pub fn App.apply(mut a: App, move msg: Msg) -> tui.Action {
             }
         }
         .AllStopped => return .Quit,
+        // `Deck` が答える。
+        .Ask(_) => return .None,
         .Select(i) => { if i < a.procs.len() { a.selected = i } }
         .Go(tab) => { if a.has(tab) { a.tab = tab } }
         .Test(m) => a.tests.apply(move m),

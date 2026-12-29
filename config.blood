@@ -62,6 +62,8 @@ pub struct Config {
     pub webhook: Option<HookSpec> = .None,
     /// 監視するDBのURLを入れた環境変数の名前。
     pub db_env: Option<str> = .None,
+    /// `devdeck mcp` からの問い合わせに答えるか。
+    pub mcp: bool = false,
 }
 
 @derive(Show)
@@ -404,7 +406,14 @@ pub fn parse_config(text: str, base_dir: str) -> Config fails { ConfigError } {
                     "webhook" => { cfg.webhook = .Some(parse_webhook(e.value)?) }
                     "db" => { cfg.db_env = .Some(parse_db(e.value)?) }
                     "test" => { cfg.test_dir = .Some(parse_test(e.value, base_dir)?) }
-                    _ => fail bad("${e.key} は知らない項目です（使えるのは [[process]], [log], [test], [webhook], [db]）"),
+                    "mcp" => {
+                        match e.value {
+                            .Table(entries) => { if entries.len() > 0 { fail bad("mcp.${entries[0].key} は知らない項目です。[mcp] の中には何も書きません") } }
+                            _ => fail bad("mcp は [mcp] の形で書いてください"),
+                        }
+                        cfg.mcp = true
+                    }
+                    _ => fail bad("${e.key} は知らない項目です（使えるのは [[process]], [log], [test], [webhook], [db], [mcp]）"),
                 }
             }
         }
