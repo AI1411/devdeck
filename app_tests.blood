@@ -284,10 +284,12 @@ test "palette finds an action and a process" {
     let _ = a.on_event(key('p', terminal.MOD_CTRL), b"", cmds)
     let t = tui.TestApp.new<Msg>(80, 24)
     t.draw { mut v => a.draw(mut v) }
-    assert t.contains("コマンドパレット") && t.contains("proc1: 停止") && t.contains("proc0: 起動")
+    assert t.contains("コマンドパレット") && t.contains("proc0: 起動")
     // 検索語がないので、絞り込みは出ない。
     for c in a.palette.all { assert c.act != Act.Filter && c.act != Act.NextHit }
     type_text(mut a, "proc1停止", cmds)
+    t.draw { mut v => a.draw(mut v) }
+    assert t.contains("proc1: 停止")
     let _ = a.on_event(key(terminal.KEY_ENTER), b"", cmds)
     assert sent(cmds) == [Cmd.Stop(1)].to_vec()
     assert a.selected == 1 && a.mode == Mode.Normal
@@ -333,4 +335,71 @@ test "parses arguments" {
     assert parse_args(["--nope"].to_vec()) is .Bad { .. }
     let got = if parse_args(["-f", "a.toml"].to_vec()) is .Run { file } { file.clone() } else { "" }
     assert got == "a.toml"
+}
+
+/// すべてのタブが使える画面。
+priv fn full_app() -> App {
+    let a = sample_app(3)
+    a.tests = TestsView.new("/src")
+    a.hooks = HooksView.new(.Some(HookSpec { port: 4000, forward: .Some(("127.0.0.1", 3000)) }))
+    a.db = DbView { env: "DATABASE_URL" }
+    a.tally = TallyView.new(["shape.lua"])
+    a
+}
+
+test "the help fits in 80 columns on every tab" {
+    let cmds = std.sync.Channel.new<Cmd>(0)
+    defer std.sync.Channel.release(move cmds)
+    let t = tui.TestApp.new<Msg>(80, 24)
+    for tab in TABS {
+        let a = full_app()
+        a.tab = tab
+        let _ = a.on_event(key('?'), b"", cmds)
+        t.draw { mut v => a.draw(mut v) }
+        assert t.contains("キー操作")
+        assert t.contains("コマンドパレット")
+        for d in a.defs {
+            if d.tab is .Some(x) && x != tab { continue }
+            assert ui.tokens.str_width_with(d.title, .Unicode) <= 28
+            assert t.contains(d.title)
+        }
+    }
+}
+
+test "the hints grow with the width and never get cut" {
+    let a = full_app()
+    let narrow = bottom_hints(a, 40)
+    let wide = bottom_hints(a, 160)
+    assert wide.len() > narrow.len()
+    for w in 10u64..160 {
+        let hints = bottom_hints(a, w)
+        assert hints[hints.len() - 1].key == "q" && hints[hints.len() - 2].key == "?"
+        let used: u64 = 0
+        for h in hints { used += hint_width(h) }
+        assert hints.len() == 2 || used + 2 <= w
+    }
+    let line = ""
+    for h in wide { line.push("${h.key} ") }
+    assert line.contains("b ") && line.contains("W ")
+    a.tab = .Hooks
+    // 送るものがなければ、送り直しは案内しない。
+    for h in bottom_hints(a, 160) { assert h.key != "B" && h.key != "r" }
+    a.frozen = true
+    for h in bottom_hints(a, 160) { assert h.key != "s" && h.key != "q" }
+}
+
+priv fn spot(list: Vec<Choice>, title: str) -> u64 {
+    for i in 0..list.len() { if list[i].title == title { return i } }
+    std.u64.MAX
+}
+
+test "the palette starts with what the open tab can do" {
+    let a = full_app()
+    a.selected = 2
+    assert choices(a)[0].title == "proc2: 起動"
+    a.tab = .Tests
+    let list = choices(a)
+    assert list[0].act == Act.TestAll
+    assert spot(list, "proc2: 起動") < spot(list, "キー操作の一覧") && spot(list, "キー操作の一覧") < spot(list, "proc0: 起動")
+    assert spot(list, "proc2: ログを見る") < spot(list, "proc0: 起動")
 }

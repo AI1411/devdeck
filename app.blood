@@ -287,20 +287,30 @@ pub fn App.can(a: App, act: Act) -> bool {
 
 priv fn toggle_title(p: ProcView) -> str { if can_stop(p.phase) { "停止" } else { "起動" } }
 
-/// 今使える操作だけをパレットに並べる。
-priv fn choices(a: App) -> Vec<Choice> {
-    let out: Vec<Choice> = []
-    for i in 0..a.procs.len() {
-        let name = a.procs[i].name.clone()
+/// 1つのプロセスへの操作。
+priv fn proc_choices(a: App, i: u64, mut out: Vec<Choice>) {
+    let name = a.procs[i].name.clone()
+    if !a.frozen {
         out.push(Choice { act: .Toggle, proc: .Some(i), title: "$name: ${toggle_title(a.procs[i])}", keys: "s" })
         out.push(Choice { act: .Restart, proc: .Some(i), title: "$name: 再起動", keys: "r" })
-        if i != a.selected { out.push(Choice { act: .Down, proc: .Some(i), title: "$name: ログを見る", keys: "" }) }
     }
+    if i != a.selected || a.tab != Tab.Procs { out.push(Choice { act: .Down, proc: .Some(i), title: "$name: ログを見る", keys: "" }) }
+}
+
+/// 今使える操作だけをパレットに並べる。今のタブで使うものから順に出す。
+priv fn choices(a: App) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    let common: Vec<Choice> = []
+    if a.tab == Tab.Procs { proc_choices(a, a.selected, mut out) }
     for d in a.defs {
         let per_proc = d.act == Act.Toggle || d.act == Act.Restart || d.act == Act.Down || d.act == Act.Up || d.act == Act.Palette
-        let here = d.tab is .None || (d.tab is .Some(t) && t == a.tab)
-        if here && !per_proc && a.can(d.act) { out.push(Choice { act: d.act, proc: .None, title: d.title.clone(), keys: d.keys.clone() }) }
+        if per_proc || (d.tab is .Some(t) && t != a.tab) || !a.can(d.act) { continue }
+        let c = Choice { act: d.act, proc: .None, title: d.title.clone(), keys: d.keys.clone() }
+        if d.tab is .None { common.push(move c) } else { out.push(move c) }
     }
+    if a.tab != Tab.Procs { proc_choices(a, a.selected, mut out) }
+    for c in common { out.push(c.clone()) }
+    for i in 0..a.procs.len() { if i != a.selected { proc_choices(a, i, mut out) } }
     out
 }
 
@@ -642,54 +652,49 @@ priv fn draw_bottom(mut a: App, mut v: tui.View<Msg>) {
         }
     } else if !a.flash.is_empty() {
         v.text(" ${a.flash}", foreground: if a.armed is .Some(_) { th.warn.foreground } else { th.accent.foreground }, height: .fixed(1), width: .Fill)
-    } else if a.frozen {
-        let hints: Vec<tui.kit.KeyHint> = [
-            tui.kit.KeyHint { key: "←/→", label: "1秒ずつ" },
-            tui.kit.KeyHint { key: "[/]", label: "前後の出来事" },
-            tui.kit.KeyHint { key: "{/}", label: "最初/最後" },
-            tui.kit.KeyHint { key: "?", label: "キー操作" },
-        ]
-        if !a.detached { hints.push(tui.kit.KeyHint { key: "Esc", label: "今に戻る" }) }
-        tui.kit.key_hints(mut v, "hints", hints)
-    } else if a.tab == Tab.Db {
-        tui.kit.key_hints(mut v, "hints", [
-            tui.kit.KeyHint { key: "j/k", label: "選ぶ" },
-            tui.kit.KeyHint { key: "PgUp/PgDn", label: "送る" },
-            tui.kit.KeyHint { key: "?", label: "キー操作" },
-            tui.kit.KeyHint { key: "q", label: "終了" },
-        ])
-    } else if a.tab == Tab.Tally {
-        tui.kit.key_hints(mut v, "hints", [
-            tui.kit.KeyHint { key: "j/k", label: "送る" },
-            tui.kit.KeyHint { key: "?", label: "キー操作" },
-            tui.kit.KeyHint { key: "q", label: "終了" },
-        ])
-    } else if a.tab == Tab.Hooks {
-        tui.kit.key_hints(mut v, "hints", [
-            tui.kit.KeyHint { key: "r", label: "再送" },
-            tui.kit.KeyHint { key: "v", label: "伏せた値" },
-            tui.kit.KeyHint { key: "PgUp/PgDn", label: "送る" },
-            tui.kit.KeyHint { key: "?", label: "キー操作" },
-            tui.kit.KeyHint { key: "q", label: "終了" },
-        ])
-    } else if a.tab == Tab.Tests {
-        tui.kit.key_hints(mut v, "hints", [
-            tui.kit.KeyHint { key: "a", label: "全テスト" },
-            tui.kit.KeyHint { key: "r", label: "失敗分を再実行" },
-            tui.kit.KeyHint { key: "Enter", label: "開閉" },
-            tui.kit.KeyHint { key: "?", label: "キー操作" },
-            tui.kit.KeyHint { key: "q", label: "終了" },
-        ])
     } else {
-        tui.kit.key_hints(mut v, "hints", [
-            tui.kit.KeyHint { key: "s", label: "起動/停止" },
-            tui.kit.KeyHint { key: "r", label: "再起動" },
-            tui.kit.KeyHint { key: "/", label: "検索" },
-            tui.kit.KeyHint { key: "^p", label: "操作を探す" },
-            tui.kit.KeyHint { key: "?", label: "キー操作" },
-            tui.kit.KeyHint { key: "q", label: "終了" },
-        ])
+        tui.kit.key_hints(mut v, "hints", bottom_hints(a, v.width().to_u64()))
     }
+}
+
+/// 画面の下の案内。今使える操作を大事な順に、幅に入る分だけ並べる。`?` と終わり方は必ず残す。
+pub fn bottom_hints(a: App, width: u64) -> Vec<tui.kit.KeyHint> {
+    let out: Vec<tui.kit.KeyHint> = []
+    let tail: Vec<tui.kit.KeyHint> = [tui.kit.KeyHint { key: "?", label: "キー操作" }]
+    let rest: Vec<tui.kit.KeyHint> = []
+    if a.frozen {
+        out.push(tui.kit.KeyHint { key: "←/→", label: "1秒ずつ" })
+        out.push(tui.kit.KeyHint { key: "[/]", label: "前後の出来事" })
+        out.push(tui.kit.KeyHint { key: "{/}", label: "最初/最後" })
+        if !a.detached { tail.push(tui.kit.KeyHint { key: "Esc", label: "今に戻る" }) }
+    } else {
+        if a.tab == Tab.Db { rest.push(tui.kit.KeyHint { key: "j/k", label: "選ぶ" }) }
+        if a.tab == Tab.Tally { rest.push(tui.kit.KeyHint { key: "j/k", label: "送る" }) }
+        tail.push(tui.kit.KeyHint { key: "q", label: "終了" })
+    }
+    for rank in 1u8..=60 {
+        for d in a.defs {
+            if d.rank != rank || d.short.is_empty() || (d.tab is .Some(t) && t != a.tab) { continue }
+            // 巻き戻し中は、そのままの意味で使えるものが少ない。上の3つと、戻り方だけにする。
+            if a.frozen || !a.can(d.act) { continue }
+            rest.push(tui.kit.KeyHint { key: d.keys.split(" ")[0].clone(), label: d.short.clone() })
+        }
+    }
+    let used: u64 = 2
+    for h in out { used += hint_width(h) }
+    for h in tail { used += hint_width(h) }
+    for h in rest {
+        if used + hint_width(h) > width { break }
+        used += hint_width(h)
+        out.push(h.clone())
+    }
+    for h in tail { out.push(h.clone()) }
+    out
+}
+
+/// 案内1つの幅。間の空白を含む。
+priv fn hint_width(h: tui.kit.KeyHint) -> u64 {
+    ui.tokens.str_width_with(h.key, .Unicode) + 1 + ui.tokens.str_width_with(h.label, .Unicode) + 2
 }
 
 /// タブに付ける印。見ていないタブの変化にも気づけるようにする。
