@@ -32,6 +32,8 @@ pub enum Msg {
     Tally(TallyMsg),
     /// 外からの質問。答えは `Ask.Tell` で返す。
     Ask(Inquiry),
+    /// 画面の下に出す、裏側からの知らせ。
+    Tip(str),
     /// すべてのプロセスが終わり、このタスクも終わる。
     AllStopped,
     /// 一覧の行がクリックされた。

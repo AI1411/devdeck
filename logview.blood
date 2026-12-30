@@ -17,6 +17,8 @@ pub struct Fall { pub n: u32, pub how: Outcome }
 pub struct ProcView {
     pub name: str,
     pub command: str,
+    /// 設定から分かる、ブラウザで開く URL。なければ空。
+    pub url: str = "",
     pub phase: Phase = .Stopped,
     /// 自動で再起動した回数と、直前の終わり方。手で起動か停止をすると消える。
     pub fall: Option<Fall> = .None,

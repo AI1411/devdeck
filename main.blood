@@ -155,7 +155,7 @@ priv fn copy_out(c: Clip, mux: terminal.Mux) -> str needs { std.sys.Stdio } {
 }
 
 /// 画面が頼んだ仕事を行う。
-priv fn do_asks(mut d: Deck, base_dir: str, tests: std.sync.Channel<TestCmd>, replays: std.sync.Channel<HookCmd>, answers: std.sync.Channel<Answer>, db_ctl: std.sync.Channel<u8>, mux: terminal.Mux) needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
+priv fn do_asks(mut d: Deck, base_dir: str, tests: std.sync.Channel<TestCmd>, replays: std.sync.Channel<HookCmd>, answers: std.sync.Channel<Answer>, db_ctl: std.sync.Channel<u8>, urls: std.sync.Channel<str>, mux: terminal.Mux) needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
     let asks = std.mem.take(mut d.app.asks)
     for ask in asks {
         match ask {
@@ -169,6 +169,7 @@ priv fn do_asks(mut d: Deck, base_dir: str, tests: std.sync.Channel<TestCmd>, re
             .Tell(a) => { let _ = answers.try_send(a.clone()) }
             .Hook(cmd) => { let _ = replays.send(cmd.clone()) }
             .Test(cmd) => { let _ = tests.send(cmd.clone()) }
+            .Browse(url) => { let _ = urls.try_send(url.clone()) }
             .Copy(c) => { d.app.flash = copy_out(c, mux) }
             // 画面の側で済んでいる。
             .Rewind => {}
@@ -271,6 +272,7 @@ priv fn side_jobs(
     replays: std.sync.Channel<HookCmd>,
     answers: std.sync.Channel<Answer>,
     db_ctl: std.sync.Channel<u8>,
+    urls: std.sync.Channel<str>,
     inbox: std.sync.Channel<Msg>,
     waker: terminal.Waker,
     cmds: std.sync.Channel<Cmd>,
@@ -299,6 +301,7 @@ priv fn side_jobs(
             if plan.to.1 != 0 { jobs.push(fork { replay_worker(hooks, plan, replays, inbox, waker) }) }
         }
         if !db_url.is_empty() { jobs.push(fork { watch_db(db_url, db_ctl, inbox, waker) }) }
+        jobs.push(fork { url_opener(urls, stop, inbox, waker) })
         jobs.push(fork { watch_signals(stop, cmds, kick) })
         for j in move jobs { j.join_ok() }
     }
@@ -343,6 +346,9 @@ priv fn run_deck(file: str, cfg: Config) -> u8 needs {
     // DB の監視に、いったん切るよう伝える。閉じると監視も終わる。
     let db_ctl = std.sync.Channel.new<u8>(1)
     defer std.sync.Channel.release(move db_ctl)
+    // ブラウザで開く URL。
+    let urls = std.sync.Channel.new<str>(8)
+    defer std.sync.Channel.release(move urls)
     let base_dir = cfg.base_dir.clone()
     let hooks = hook_dir(base_dir)
     // 何も送らない。閉じることが、ほかのタスクへの終わりの合図になる。
@@ -368,13 +374,13 @@ priv fn run_deck(file: str, cfg: Config) -> u8 needs {
         for _ in 0u64..3 { probers.push(fork { probe_worker(probes, cmds, kick) }) }
         let watcher = fork { watch_files(specs, stop, cmds, kick, inbox, ui_waker) }
         let meter = fork { watch_stats(stop, inbox, ui_waker) }
-        let side = fork { side_jobs(cfg, go_dir, tmp, db_url, raw, stop, tests, replays, answers, db_ctl, inbox, ui_waker, cmds, kick) }
+        let side = fork { side_jobs(cfg, go_dir, tmp, db_url, raw, stop, tests, replays, answers, db_ctl, urls, inbox, ui_waker, cmds, kick) }
         let status = tui.run(
             mut rt, mut deck, config, wake, inbox,
             { mut d, mut v =>
                 if d.app.tab == Tab.Hooks { d.app.hooks.load(hooks) }
                 // 届いたものから頼まれた仕事（外からの質問への答え）は、描く前に済ませる。
-                do_asks(mut d, base_dir, tests, replays, answers, db_ctl, mux)
+                do_asks(mut d, base_dir, tests, replays, answers, db_ctl, urls, mux)
                 d.draw(std.sys.Clock.now(), mut v)
                 let size = pty_size(v.width(), v.height())
                 if size != d.app.sent_size {
@@ -386,7 +392,7 @@ priv fn run_deck(file: str, cfg: Config) -> u8 needs {
             { mut d, move msg => d.apply(std.sys.Clock.now(), move msg) },
             { mut d, ev, raw =>
                 let act = d.on_event(std.sys.Clock.now(), ev, raw, cmds)
-                do_asks(mut d, base_dir, tests, replays, answers, db_ctl, mux)
+                do_asks(mut d, base_dir, tests, replays, answers, db_ctl, urls, mux)
                 kick.wake()
                 act
             },
@@ -399,6 +405,7 @@ priv fn run_deck(file: str, cfg: Config) -> u8 needs {
         std.sync.Channel.close(tests)
         std.sync.Channel.close(stop)
         std.sync.Channel.close(db_ctl)
+        std.sync.Channel.close(urls)
         std.sync.Channel.close(replays)
         std.sync.Channel.close(answers)
         kick.wake()

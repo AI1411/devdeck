@@ -41,6 +41,8 @@ pub fn Deck.apply(mut d: Deck, now: u64, move msg: Msg) -> tui.Action {
         // 答えは、描く前に渡す。
         return .Redraw
     }
+    // 下の行は、過去の画面でも今の画面の分を出す。
+    if msg is .Tip(_) { return d.app.apply(move msg) }
     if !recordable(msg) {
         // 画面を動かすだけのもの。見えている側に当てる。
         if !(msg is .AllStopped) && d.past is .Some(_) {

@@ -45,6 +45,8 @@ pub struct ProcSpec {
     pub deps: Vec<u64> = [],
     pub restart: RestartMode = .Never,
     pub watch: Option<WatchSpec> = .None,
+    /// ブラウザで開く URL。空なら、`ready` かポートから決める。
+    pub url: str = "",
 }
 
 /// 準備完了を待つ時間の既定値。
@@ -242,7 +244,11 @@ priv fn parse_process(v: toml.Value, nth: u64, base_dir: str) -> Draft fails { C
                         }
                     }
                     "watch" => { spec.watch = .Some(parse_watch(e.value, here, spec.cwd)?) }
-                    _ => fail bad("$here は知らない項目です（使えるのは name, command, cwd, autostart, env, ready, depends_on, restart, watch）"),
+                    "url" => {
+                        spec.url = want_str(e.value, here)?
+                        if !is_web_url(spec.url) { fail bad("$here は http:// か https:// で始まる URL を書いてください。空白は使えません") }
+                    }
+                    _ => fail bad("$here は知らない項目です（使えるのは name, command, cwd, autostart, env, ready, depends_on, restart, watch, url）"),
                 }
             }
         }

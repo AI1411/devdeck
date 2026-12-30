@@ -21,6 +21,8 @@ pub enum Ask {
     Rewind,
     /// 記録をレポートに書き出す。
     Report,
+    /// この URL をブラウザで開く。
+    Browse(str),
     /// 端末のクリップボードに入れる。
     Copy(Clip),
 }
@@ -76,7 +78,11 @@ pub struct App {
 
 pub fn App.new(source: str, specs: Vec<ProcSpec>) -> App {
     let procs: Vec<ProcView> = []
-    for s in specs { procs.push(ProcView.new(s.name, s.command)) }
+    for s in specs {
+        let p = ProcView.new(s.name, s.command)
+        p.url = configured_url(s)
+        procs.push(move p)
+    }
     let names: Vec<str> = []
     for s in specs { names.push(s.name.clone()) }
     App {
@@ -222,6 +228,7 @@ pub fn App.apply(mut a: App, move msg: Msg) -> tui.Action {
             }
         }
         .AllStopped => return .Quit,
+        .Tip(text) => { a.flash = text }
         // `Deck` が答える。
         .Ask(_) => return .None,
         .Select(i) => { if i < a.procs.len() { a.selected = i; a.merged = false } }
@@ -322,7 +329,7 @@ pub fn App.can(a: App, act: Act) -> bool {
         .Down | .Up => a.tab != Tab.Procs || a.procs.len() > 1,
         .Go(tab) => tab != a.tab && a.has(tab),
         .Merged => !a.merged && a.procs.len() > 1,
-        .Toggle | .Restart => !a.merged,
+        .Toggle | .Restart | .Browse => !a.merged,
         .Replay => !a.hooks.sel.is_empty() && !a.hooks.forward.is_empty(),
         .Break => a.hooks.breaking() || (!a.hooks.sel.is_empty() && !a.hooks.forward.is_empty()),
         .Hunt => a.tests.hunting() || a.tests.hunt_target() is .Some(_),
@@ -376,6 +383,7 @@ pub fn App.run_act(mut a: App, act: Act, cmds: std.sync.Channel<Cmd>) {
     let rows = a.log_rows
     let page = std.num.max<u64>(rows, 2).to_i64() - 1
     if !a.can(act) {
+        if a.merged && !a.frozen && act == Act.Browse { a.flash = "ブラウザで開くプロセスを、j/k で選んでください" }
         if a.merged && !a.frozen && (act == Act.Toggle || act == Act.Restart) { a.flash = "すべてのプロセスには、S 全起動、X 全停止、R 全再起動を使います。1つだけなら j/k で選んでください" }
         return
     }
@@ -427,6 +435,10 @@ pub fn App.run_act(mut a: App, act: Act, cmds: std.sync.Channel<Cmd>) {
         .Left | .Right | .NextHit | .PrevHit | .PrevError | .Filter | .Unsearch => {
             if a.merged { a.all.view.move_in(act, rows) } else { a.procs[i].move_in(act, rows) }
         }
+        .Browse => match a.procs[i].web_url() {
+            .Ok(url) => { a.flash = "ブラウザで開いています: $url"; a.asks.push(.Browse(url)) }
+            .Err(why) => { a.flash = why }
+        },
         .Copy => { if a.clip() is .Some(c) { a.asks.push(.Copy(c)) } }
         .Clear => { if a.merged { a.all.clear() } else { a.procs[i].clear_log() } }
         .Palette => {
