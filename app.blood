@@ -21,6 +21,10 @@ pub enum Ask {
     Rewind,
     /// 記録をレポートに書き出す。
     Report,
+    /// この URL をブラウザで開く。
+    Browse(str),
+    /// 端末のクリップボードに入れる。
+    Copy(Clip),
 }
 
 pub struct App {
@@ -66,6 +70,8 @@ pub struct App {
     pub frozen: bool = false,
     /// 書き出したレポートの中か。戻る先の「今」がない。
     pub detached: bool = false,
+    /// 明るい配色で描いたか。レポートも同じ配色にする。
+    pub light: bool = false,
     /// 上の行の右側に、いつもの表示の代わりに出す文字。
     pub banner: str = "",
     /// 直近の `ps` の結果。
@@ -74,7 +80,11 @@ pub struct App {
 
 pub fn App.new(source: str, specs: Vec<ProcSpec>) -> App {
     let procs: Vec<ProcView> = []
-    for s in specs { procs.push(ProcView.new(s.name, s.command)) }
+    for s in specs {
+        let p = ProcView.new(s.name, s.command)
+        p.url = configured_url(s)
+        procs.push(move p)
+    }
     let names: Vec<str> = []
     for s in specs { names.push(s.name.clone()) }
     App {
@@ -220,6 +230,7 @@ pub fn App.apply(mut a: App, move msg: Msg) -> tui.Action {
             }
         }
         .AllStopped => return .Quit,
+        .Tip(text) => { a.flash = text }
         // `Deck` が答える。
         .Ask(_) => return .None,
         .Select(i) => { if i < a.procs.len() { a.selected = i; a.merged = false } }
@@ -298,6 +309,16 @@ priv fn App.step(mut a: App, down: bool) {
     }
 }
 
+/// 見ているタブで、コピーできるもの。
+priv fn App.clip(a: App) -> Option<Clip> {
+    match a.tab {
+        .Procs => { let c = a.shown().clip(a.log_rows); if c.text.is_empty() { .None } else { .Some(c) } }
+        .Tests => a.tests.clip(),
+        .Hooks => a.hooks.clip(),
+        _ => .None,
+    }
+}
+
 /// 今の状態で意味のある操作か。
 pub fn App.can(a: App, act: Act) -> bool {
     let p = a.shown()
@@ -305,11 +326,12 @@ pub fn App.can(a: App, act: Act) -> bool {
     match act {
         .NextHit | .PrevHit => p.hit_count() > 0,
         .PrevError => p.error_count() > 0,
-        .Filter | .Unsearch => !p.query.is_empty(),
+        .Filter => !p.query.is_empty(),
+        .Unsearch => !p.query.is_empty() || p.cur is .Some(_),
         .Down | .Up => a.tab != Tab.Procs || a.procs.len() > 1,
         .Go(tab) => tab != a.tab && a.has(tab),
         .Merged => !a.merged && a.procs.len() > 1,
-        .Toggle | .Restart => !a.merged,
+        .Toggle | .Restart | .Browse => !a.merged,
         .Replay => !a.hooks.sel.is_empty() && !a.hooks.forward.is_empty(),
         .Break => a.hooks.breaking() || (!a.hooks.sel.is_empty() && !a.hooks.forward.is_empty()),
         .Hunt => a.tests.hunting() || a.tests.hunt_target() is .Some(_),
@@ -318,6 +340,8 @@ pub fn App.can(a: App, act: Act) -> bool {
         .StartAll => { for q in a.procs { if !can_stop(q.phase) { return true } }; false }
         .Left => !a.wrap && p.skip > 0,
         .Right => !a.wrap,
+        // レポートの中からは、端末にもブラウザにも働きかけない。
+        .Copy => !a.detached && a.clip() is .Some(_),
         .Save | .Clear => p.log.end() > p.log.first(),
         _ => true,
     }
@@ -361,6 +385,7 @@ pub fn App.run_act(mut a: App, act: Act, cmds: std.sync.Channel<Cmd>) {
     let rows = a.log_rows
     let page = std.num.max<u64>(rows, 2).to_i64() - 1
     if !a.can(act) {
+        if a.merged && !a.frozen && act == Act.Browse { a.flash = "ブラウザで開くプロセスを、j/k で選んでください" }
         if a.merged && !a.frozen && (act == Act.Toggle || act == Act.Restart) { a.flash = "すべてのプロセスには、S 全起動、X 全停止、R 全再起動を使います。1つだけなら j/k で選んでください" }
         return
     }
@@ -412,6 +437,11 @@ pub fn App.run_act(mut a: App, act: Act, cmds: std.sync.Channel<Cmd>) {
         .Left | .Right | .NextHit | .PrevHit | .PrevError | .Filter | .Unsearch => {
             if a.merged { a.all.view.move_in(act, rows) } else { a.procs[i].move_in(act, rows) }
         }
+        .Browse => match a.procs[i].web_url() {
+            .Ok(url) => { a.flash = "ブラウザで開いています: $url"; a.asks.push(.Browse(url)) }
+            .Err(why) => { a.flash = why }
+        },
+        .Copy => { if a.clip() is .Some(c) { a.asks.push(.Copy(c)) } }
         .Clear => { if a.merged { a.all.clear() } else { a.procs[i].clear_log() } }
         .Palette => {
             a.palette = Palette.new(choices(a))
@@ -814,6 +844,7 @@ priv fn draw_top(a: App, mut v: tui.View<Msg>, right: str) {
 
 pub fn App.draw(mut a: App, mut v: tui.View<Msg>) {
     let th = v.theme()
+    a.light = th.mode is .Light
     let cols = v.width()
     let rows = v.height()
     a.list_rows = rows.to_u64().saturating_sub(if a.procs.len() > 1 { 3 } else { 2 })

@@ -1,0 +1,53 @@
+namespace devdeck
+
+test "chooses the address to open" {
+    let named = ProcView.new("web", "x")
+    assert named.web_url() is .Err(why) && why.contains("見つかりません")
+    named.ports = .Some([3000])
+    assert named.web_url() is .Ok(u) && u == "http://localhost:3000/"
+    named.ports = .Some([3000, 9229])
+    assert named.web_url() is .Err(why) && why.contains("3000、9229")
+    named.url = "https://app.localhost/"
+    assert named.web_url() is .Ok(u) && u == "https://app.localhost/"
+    let s = ProcSpec { name: "a", command: "x", cwd: "/", ready: .Http { host: "127.0.0.1", port: 8080, path: "/health" } }
+    assert configured_url(s) == "http://127.0.0.1:8080/"
+    s.url = "http://localhost:1/docs"
+    assert configured_url(s) == "http://localhost:1/docs"
+}
+
+test "only web addresses can be configured" {
+    for u in ["http://localhost:3000", "https://example.com/a?b=c", "HTTP://x"] { assert is_web_url(u) }
+    for u in ["file:///etc/passwd", "javascript:alert(1)", "localhost:3000", "http://", "http:///x", "http://a b", "http://a\nb", "-a http://x", ""] { assert !is_web_url(u) }
+    let cfg = parse_config("[[process]]\nname = \"a\"\ncommand = \"x\"\nurl = \"http://localhost:5173/\"\n", "/w")?
+    assert cfg.procs[0].url == "http://localhost:5173/"
+}
+
+test "tells whether the browser could be started" {
+    provide { std.sys.Host } {
+        let stop = std.sync.Channel.new<u8>(0)
+        defer std.sync.Channel.release(move stop)
+        assert open_with("true", "http://x/", stop)
+        assert !open_with("false", "http://x/", stop)
+        assert !open_with("no-such-opener-here", "http://x/", stop)
+        // 前面で動き続けるブラウザは、開けたとみなす。
+        assert open_with("/bin/sh -c 'exec sleep 4'", "http://x/", stop)
+    }
+}
+
+test "o asks for the browser and explains when it cannot" {
+    let cmds = std.sync.Channel.new<Cmd>(0)
+    defer std.sync.Channel.release(move cmds)
+    let a = App.new("devdeck.toml", [ProcSpec { name: "a", command: "x", cwd: "/" }, ProcSpec { name: "b", command: "x", cwd: "/", url: "http://localhost:9/" }].to_vec())
+    let ev: terminal.Event = .Key { code: 'o', mods: 0, kind: terminal.KEY_PRESS }
+    let _ = a.on_event(ev, b"", cmds)
+    assert a.asks.is_empty() && a.flash.contains("url = ")
+    a.selected = 1
+    let _ = a.on_event(ev, b"", cmds)
+    assert a.asks[0] is .Browse(u) && u == "http://localhost:9/"
+    a.asks.clear()
+    a.merged = true
+    let _ = a.on_event(ev, b"", cmds)
+    assert a.asks.is_empty() && a.flash.contains("j/k")
+    let _ = a.apply(.Tip("だめでした"))
+    assert a.flash == "だめでした"
+}

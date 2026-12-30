@@ -17,6 +17,8 @@ pub struct Fall { pub n: u32, pub how: Outcome }
 pub struct ProcView {
     pub name: str,
     pub command: str,
+    /// 設定から分かる、ブラウザで開く URL。なければ空。
+    pub url: str = "",
     pub phase: Phase = .Stopped,
     /// 自動で再起動した回数と、直前の終わり方。手で起動か停止をすると消える。
     pub fall: Option<Fall> = .None,
@@ -276,6 +278,20 @@ priv fn in_sight(p: ProcView, at: Spot, rows: u64) -> bool {
     !is_before(at, from) && is_before(at, ahead(p, from, rows))
 }
 
+/// ログの `line` 行目が見えているか。
+pub fn ProcView.sees(p: ProcView, line: u64, rows: u64) -> bool {
+    let (from, to) = p.window(rows)
+    for k in from..to { if p.line_at(k) == line { return true } }
+    false
+}
+
+/// 見えている並びの範囲。終わりは含まない。
+pub fn ProcView.window(p: ProcView, rows: u64) -> (u64, u64) {
+    let from = start(p, rows)
+    let to = ahead(p, from, rows)
+    (from.k, if to.sub > 0 { to.k + 1 } else { to.k })
+}
+
 /// その行が見えるように動かす。見えていれば動かさない。
 priv fn reveal(mut p: ProcView, at: Spot, rows: u64) {
     if in_sight(p, at, rows) { return }
@@ -313,7 +329,7 @@ pub fn ProcView.jump_error(mut p: ProcView, rows: u64) {
     p.filter = false
     // 今いる行が見えていれば、そこから。見えていなければ、見えている範囲の終わりから。
     let here = ahead(p, start(p, rows), rows).k
-    if p.cur is .Some(c) && in_sight(p, Spot { k: c, sub: 0 }, rows) { here = c }
+    if p.cur is .Some(c) && p.sees(c, rows) { here = c }
     let n = errors_before(p, here)
     let line = p.errs.get(if n == 0 { p.errs.len() - 1 } else { n - 1 }) ?? 0
     p.cur = .Some(line)
@@ -348,7 +364,7 @@ pub fn ProcView.move_in(mut p: ProcView, act: Act, rows: u64) {
         .PrevHit => p.jump(false, rows),
         .PrevError => p.jump_error(rows),
         .Filter => p.toggle_filter(),
-        .Unsearch => p.set_query(""),
+        .Unsearch => { p.set_query(""); p.cur = .None }
         _ => {}
     }
 }

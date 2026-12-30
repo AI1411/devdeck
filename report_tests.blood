@@ -137,3 +137,16 @@ priv fn log_part(screen: str) -> Vec<str> {
     let rows = screen.split("\n")
     rows[3..rows.len() - 2].to_vec()
 }
+
+test "a report keeps the light colours" {
+    let d = busy_deck()
+    let t = tui.TestApp.new<Msg>(80, 24)
+    t.draw { mut v => d.draw(9_000_000_000, mut v) }
+    let dark = Player.open(d.encode(9_000_000_000).view_of())?
+    assert !dark.opened().light
+    t.rt.set_mode(.Light)
+    t.draw { mut v => d.draw(9_000_000_000, mut v) }
+    let light = Player.open(d.encode(9_000_000_000).view_of())?
+    assert light.opened().light
+    assert std.json.encode(light.draw(80, 24)) != std.json.encode(dark.draw(80, 24))
+}

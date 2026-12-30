@@ -1,0 +1,56 @@
+/// プロセスの URL を決めて、ブラウザで開く。
+namespace devdeck
+
+/// 開き始めてからこの秒数の間に失敗しなければ、開けたとみなす。
+priv const OPEN_WAIT_S: u64 = 2
+
+/// 設定から分かる URL。なければ空。
+pub fn configured_url(s: ProcSpec) -> str {
+    if !s.url.is_empty() { return s.url.clone() }
+    if s.ready is .Http { host, port, .. } { "http://$host:$port/" } else { "" }
+}
+
+/// 開く URL。決められなければ、どうすればよいかを返す。
+pub fn ProcView.web_url(p: ProcView) -> Result<str, str> {
+    if !p.url.is_empty() { return .Ok(p.url.clone()) }
+    let how = "設定の [[process]] に url = \"http://localhost:3000\" のように書くと、それを開きます"
+    let ports = p.ports ?? []
+    if ports.is_empty() { return .Err("${p.name} の待ち受けているポートが見つかりません。$how") }
+    if ports.len() == 1 { return .Ok("http://localhost:${ports[0]}/") }
+    let list = ""
+    for x in ports { if !list.is_empty() { list.push("、") }; list.push("$x") }
+    .Err("${p.name} は複数のポート（$list）で待ち受けています。$how")
+}
+
+/// 設定に書いた URL を確かめる。ほかの種類の URL は、別のアプリを動かすことがある。
+pub fn is_web_url(url: str) -> bool {
+    let low = std.text.ascii_lower_str(url)
+    let from: u64 = if low.starts_with("http://") { 7 } else if low.starts_with("https://") { 8 } else { return false }
+    if url.len() == from || url[from..from + 1] == "/" { return false }
+    for c in std.bytes.of_str(url) { if c <= 0x20u8 || c == 0x7Fu8 { return false } }
+    !terminal.has_term_hazard(url)
+}
+
+/// ブラウザは devdeck を閉じても残るように、シェルから切り離して動かす。URL は引数で渡し、シェルに解釈させない。
+priv fn open_script(opener: str) -> str {
+    "command -v $opener >/dev/null 2>&1 || exit 127; $opener \"$$1\" >/dev/null 2>&1 </dev/null & p=$$!; sleep $OPEN_WAIT_S; kill -0 $$p 2>/dev/null && exit 0; wait $$p"
+}
+
+pub fn open_with(opener: str, url: str, stop: std.sync.Channel<u8>) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.Command { args: ["-c", open_script(opener), "devdeck", url.clone()], ..std.sys.command("/bin/sh") }
+    run_text(cmd, 10_000_000_000) { stop.is_closed() } is .Some(o) && exit_ok(o)
+}
+
+/// 頼まれた URL を順に開く。
+pub fn url_opener(urls: std.sync.Channel<str>, stop: std.sync.Channel<u8>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.sys.Process, std.sys.Clock, terminal.TermWakeSys } {
+    let opener = if std.os.target() is .MacOs { "open" } else { "xdg-open" }
+    loop {
+        let url = urls.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let ok = open_with(opener, url, stop)
+        if stop.is_closed() { return }
+        if !ok {
+            let _ = inbox.send(.Tip("ブラウザを開けませんでした。この URL を開いてください: $url"))
+            let _ = waker.wake()
+        }
+    }
+}

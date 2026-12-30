@@ -89,3 +89,11 @@ test "reads plugins and mcp" {
     assert config_message(cat([named("a", ""), "[plugin]\nfile = \"a.lua\"\n"])).contains("[[plugin]]")
     assert config_message(cat([named("a", ""), "[mcp]\nport = 1\n"])).contains("mcp.port")
 }
+
+test "reads the colours" {
+    assert parse_config(named("a", ""), "/w")?.look == Look.Dark
+    assert parse_config(cat([named("a", ""), "[ui]\ntheme = \"light\"\n"]), "/w")?.look == Look.Light
+    assert parse_config(cat([named("a", ""), "[ui]\ntheme = \"auto\"\n"]), "/w")?.look == Look.Auto
+    assert config_message(cat([named("a", ""), "[ui]\ntheme = \"blue\"\n"])).contains("auto")
+    assert config_message(cat([named("a", ""), "[ui]\ncolor = 1\n"])).contains("ui.color")
+}

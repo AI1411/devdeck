@@ -45,6 +45,8 @@ pub enum Act {
     PrevError,
     Save,
     Clear,
+    Copy,
+    Browse,
     Rewind,
     Report,
     Palette,
@@ -55,7 +57,7 @@ pub enum Act {
 /// 画面の外に働きかける操作か。巻き戻している間は使えない。
 pub fn Act.touches(a: Act) -> bool {
     match a {
-        .TestAll | .TestFailed | .Hunt | .Replay | .Break | .Toggle | .Restart | .StartAll | .StopAll | .RestartAll | .Save | .Clear => true,
+        .TestAll | .TestFailed | .Hunt | .Replay | .Break | .Toggle | .Restart | .StartAll | .StopAll | .RestartAll | .Save | .Clear | .Browse => true,
         _ => false,
     }
 }
@@ -116,6 +118,10 @@ pub fn act_defs() -> Vec<ActDef> {
         def_in(.Procs, .PrevError, "e", "前のエラーの行", [k('e')]).hint("前のエラー", 13),
         def_in(.Procs, .Save, "w", "ログをファイルに保存", [k('w')]).hint("ログ保存", 52),
         def_in(.Procs, .Clear, "c", "ログを消す", [k('c')]),
+        def_in(.Procs, .Browse, "o", "ブラウザで開く", [k('o')]).hint("ブラウザ", 31),
+        def_in(.Procs, .Copy, "y", "見えているログをコピー", [k('y')]).hint("コピー", 34),
+        def_in(.Tests, .Copy, "y", "再現コマンドをコピー", [k('y')]).hint("コピー", 22),
+        def_in(.Hooks, .Copy, "y", "curl のコマンドをコピー", [k('y')]).hint("curl をコピー", 22),
         def(.PageUp, "PgUp ^u", "前へ送る", [k(terminal.KEY_PAGE_UP), ctrl('u')]),
         def(.PageDown, "PgDn ^d", "後へ送る", [k(terminal.KEY_PAGE_DOWN), ctrl('d')]),
         def(.Top, "g", "先頭", [k('g'), k(terminal.KEY_HOME)]),

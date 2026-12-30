@@ -31,6 +31,8 @@ pub struct ReportHead {
     pub selected: u64,
     /// すべてのログを見ていたか。
     pub merged: bool,
+    /// 明るい配色か。
+    pub light: bool,
     /// 初めの状態を作るためだけの件数。
     pub before: u64,
     pub count: u64,
@@ -167,7 +169,7 @@ pub fn Deck.encode(d: Deck, now: u64) -> std.bytes.Bytes {
         version: REPORT_VERSION, source: d.app.source.clone(), procs,
         test_dir: d.app.tests.dir.clone(), hook_port: d.app.hooks.port, hook_forward: d.app.hooks.forward.clone(),
         db_env: d.app.db.env.clone(), db_label: d.app.db.label.clone(), plugins: d.app.tally.names(),
-        now, offset_ns: d.offset_ns, open_at: at.saturating_sub(h.dropped), tab, selected, merged, before: before.len(), count: h.end() - h.dropped,
+        now, offset_ns: d.offset_ns, open_at: at.saturating_sub(h.dropped), tab, selected, merged, light: d.app.light, before: before.len(), count: h.end() - h.dropped,
     }
     let out = std.bytes.Bytes.new()
     out.push_str(std.json.encode(head))

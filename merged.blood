@@ -23,7 +23,8 @@ pub struct Merged {
 priv const LABEL_WIDTH: u64 = 10
 
 /// プロセス名の色。隣り合うプロセスが同じ色にならないように並べる。赤はエラーに使うので入れない。
-priv const LABEL_COLORS: [u8; 10] = [6, 3, 5, 2, 4, 14, 11, 13, 10, 12]
+/// 明るい色（8〜15）は、明るい背景で読めない端末が多いので使わない。
+priv const LABEL_COLORS: [u8; 5] = [6, 3, 5, 2, 4]
 
 pub fn Merged.new(names: Vec<str>) -> Merged {
     let width: u64 = 1

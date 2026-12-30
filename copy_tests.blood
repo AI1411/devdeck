@@ -1,0 +1,60 @@
+namespace devdeck
+
+priv fn hook(head: str, body: [u8]) -> HookRecord { HookRecord { id: "1-a", raw_head: std.bytes.of_str(head), body: body.to_vec() } }
+
+test "quotes words for the shell" {
+    assert shell_quote("abc-1.2/x") == "abc-1.2/x"
+    assert shell_quote("") == "''"
+    assert shell_quote("a b") == "'a b'"
+    assert shell_quote("it's $$HOME `x`") == "'it'\\''s $$HOME `x`'"
+}
+
+test "a webhook becomes a curl command with its secrets hidden" {
+    let r = hook("POST /pay?a=[1] HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\nContent-Type: application/json\r\nX-Signature: abc\r\nX-Empty:\r\n\r\n", b"{\"a\":'1'}")
+    let text = curl_text(r, "http://127.0.0.1:3000", false)?
+    assert text == """
+    curl -X POST 'http://127.0.0.1:3000/pay?a=[1]' --globoff \\
+      -H 'Content-Type: application/json' \\
+      -H 'X-Signature: [redacted]' \\
+      -H 'X-Empty;' \\
+      --data-raw '{"a":'\\''1'\\''}'
+    """.trim_end()
+    assert curl_text(r, "http://127.0.0.1:3000", true)?.contains("X-Signature: abc")
+    // 文字でない本文と、端末の操作になる文字は、ファイルから読む。
+    for body in [[0xffu8, 1].to_vec(), std.bytes.of_str("\x1b[201~rm")] {
+        let odd = curl_text(hook("PUT / HTTP/1.1\r\nHost: x\r\n\r\n", body), "http://127.0.0.1:1", false)?
+        assert odd.starts_with("tail -c ${body.len()} .devdeck/webhooks/1-a.http | curl -X PUT http://127.0.0.1:1/")
+        assert odd.ends_with("--data-binary @-") && odd.contains("-H 'Content-Type:'")
+    }
+    let get = curl_text(hook("GET /a HTTP/1.1\r\nHost: x\r\n\r\n", b""), "http://127.0.0.1:1", false)?
+    assert get == "curl -X GET http://127.0.0.1:1/a"
+}
+
+test "copies what is on the screen, or the line that was found" {
+    let p = ProcView.new("api", "run")
+    for i in 0u64..30 { p.log.push(std.bytes.of_str("\x1b[32mline $i\x1b[0m\n")) }
+    p.refresh()
+    assert p.clip(3).text == "line 27\nline 28\nline 29\n"
+    p.set_query("line 5")
+    p.jump(false, 3)
+    assert p.clip(3).text == "line 5"
+    p.scroll(1000, 3)
+    assert p.clip(3).text == "line 27\nline 28\nline 29\n"
+    // 折り返していても、行は途中で切らない。
+    p.log.push(b"0123456789\n")
+    p.wrap = 4
+    assert p.clip(2).text == "0123456789\n"
+}
+
+test "copies the command that runs the chosen test again" {
+    let t = TestsView.new("/src")
+    assert t.clip() is .None
+    t.apply(.Begin { label: "all", targets: [] })
+    t.apply(.Events([GoEvent { action: "start", pkg: "x/y" }, GoEvent { action: "run", pkg: "x/y", name: "TestA" }, GoEvent { action: "fail", pkg: "x/y", name: "TestA" }, GoEvent { action: "fail", pkg: "x/y" }]))
+    t.apply(.End { finished: true, trouble: "" })
+    for i in 0..t.tree.nodes.len() {
+        t.pick(i)
+        let want = if t.tree.nodes[i].name.is_empty() { "go test -count=1 x/y" } else { "go test -count=1 -run '^TestA$' x/y" }
+        assert t.clip() is .Some(c) && c.text == want
+    }
+}

@@ -27,7 +27,7 @@ pub struct Mark { pub n: u64, pub at: str, pub text: str, pub bad: bool }
 pub struct Shown { pub pos: u64, pub count: u64, pub rows: Vec<Vec<Run>> }
 
 @derive(std.Json)
-pub struct Opened { pub source: str, pub made: str, pub count: u64, pub marks: Vec<Mark> }
+pub struct Opened { pub source: str, pub made: str, pub count: u64, pub light: bool, pub marks: Vec<Mark> }
 
 pub fn Player.open(raw: [u8]) -> Player fails { std.Malformed } {
     let (deck, head) = decode_report(raw)?
@@ -47,7 +47,7 @@ pub fn Player.opened(p: Player) -> Opened {
             marks.push(Mark { n: n + 1, at: p.clock(m.at, "%H:%M:%S"), text: e.text.clone(), bad: e.bad })
         }
     }
-    Opened { source: p.head.source.clone(), made: p.clock(p.head.now, "%Y-%m-%d %H:%M:%S"), count: p.head.count, marks }
+    Opened { source: p.head.source.clone(), made: p.clock(p.head.now, "%Y-%m-%d %H:%M:%S"), count: p.head.count, light: p.head.light, marks }
 }
 
 pub fn Player.seek(mut p: Player, n: u64) {
@@ -92,6 +92,7 @@ priv fn color_text(c: terminal.Color) -> str {
 
 pub fn Player.draw(mut p: Player, cols: u16, rows: u16) -> Shown {
     let t = tui.TestApp.new<Msg>(cols, rows)
+    if p.head.light { t.rt.set_mode(.Light) }
     t.draw { mut v => p.deck.draw(p.head.now, mut v) }
     let out: Vec<Vec<Run>> = []
     for y in 0..rows.to_u64() {

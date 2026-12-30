@@ -41,6 +41,8 @@ pub fn Deck.apply(mut d: Deck, now: u64, move msg: Msg) -> tui.Action {
         // 答えは、描く前に渡す。
         return .Redraw
     }
+    // 下の行は、過去の画面でも今の画面の分を出す。
+    if msg is .Tip(_) { return d.app.apply(move msg) }
     if !recordable(msg) {
         // 画面を動かすだけのもの。見えている側に当てる。
         if !(msg is .AllStopped) && d.past is .Some(_) {
@@ -127,6 +129,7 @@ pub fn Deck.draw(mut d: Deck, now: u64, mut v: tui.View<Msg>) {
         r.view.draw(mut v)
         // 大きさは、今の画面に戻ったときと、プロセスへの連絡にも使う。
         d.app.log_rows = r.view.log_rows
+        d.app.light = r.view.light
         d.past = .Some(move r)
         return
     }

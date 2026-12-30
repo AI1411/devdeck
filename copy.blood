@@ -1,0 +1,86 @@
+/// 画面で見ているものを、ほかの場所へ貼れる文字にする。
+namespace devdeck
+
+/// コピーするもの。`what` は、何をコピーしたかの説明。
+pub struct Clip { pub text: str, pub what: str }
+
+/// 端末に渡す大きさの上限。これより大きいと、受け取らない端末が多い。
+pub const CLIP_MAX: u64 = 1024 * 1024
+
+/// シェルの1語にする。
+pub fn shell_quote(s: str) -> str {
+    let plain = !s.is_empty()
+    for c in std.bytes.of_str(s) {
+        if !is_word_byte(c) && !(c == '-' || c == '.' || c == '/' || c == ':' || c == '=' || c == ',' || c == '+' || c == '@' || c == '%') { plain = false }
+    }
+    if plain { return s.clone() }
+    let out = "'"
+    for c in s.chars() { if c == '\'' { out.push("'\\''") } else { out.push(std.text.from_scalar(c)) } }
+    out.push("'")
+    out
+}
+
+/// 貼り付けても端末の操作にならない文字だけか。
+priv fn is_safe_text(raw: [u8]) -> bool {
+    let s = std.text.from_utf8_lossy(raw)
+    if std.bytes.of_str(s) != raw { return false }
+    for c in s.chars() { if (c < 0x20 && c != '\n' && c != '\t') || (c >= 0x7F && c < 0xA0) { return false } }
+    true
+}
+
+/// `r` と同じ要求を `base`（`http://host:port`）へ送る curl のコマンド。
+///
+/// 秘密のヘッダーは、`reveal` でなければ伏せる。本文が文字でないときは、保存したファイルから読む。
+pub fn curl_text(r: HookRecord, base: str, reveal: bool) -> str fails { BadRequest } {
+    let head = parse_hook_head(r.raw_head)?
+    let url = "$base${clean_text(std.bytes.of_str(origin_target(head.target)))}"
+    let out = "curl -X ${shell_quote(head.method)} ${shell_quote(url)}"
+    if url.contains("[") || url.contains("{") { out.push(" --globoff") }
+    let typed = false
+    for h in head.headers {
+        if is_hop_header(h.name) { continue }
+        if h.name.eq_ignore_ascii_case("content-type") { typed = true }
+        let value = if is_secret_header(h.name) && !reveal { "[redacted]" } else { clean_text(h.value) }
+        // 値が空のヘッダーは、curl では「;」で終わる書き方になる。
+        out.push(" \\\n  -H ${shell_quote(if value.is_empty() { "${h.name};" } else { "${h.name}: $value" })}")
+    }
+    if r.body.is_empty() { return out }
+    // 書かないと、curl がフォームの種類を付けてしまう。
+    if !typed { out.push(" \\\n  -H 'Content-Type:'") }
+    if is_safe_text(r.body) {
+        out.push(" \\\n  --data-raw ${shell_quote(std.text.from_utf8_lossy(r.body))}")
+        return out
+    }
+    "tail -c ${r.body.len()} ${shell_quote(".devdeck/webhooks/${r.id}.http")} | $out \\\n  --data-binary @-"
+}
+
+/// 見えているログ。検索かエラーで選んだ行が見えていれば、その1行。
+pub fn ProcView.clip(p: ProcView, rows: u64) -> Clip {
+    if p.cur is .Some(n) && p.sees(n, rows) { return Clip { text: plain_text(p.log.line(n)), what: "選んだ1行" } }
+    let (from, to) = p.window(rows)
+    let out = ""
+    for k in from..to { out.push(plain_text(p.log.line(p.line_at(k)))); out.push("\n") }
+    Clip { text: out, what: "見えているログ ${to - from}行" }
+}
+
+/// 選んでいるテストを、もう一度動かすコマンド。
+pub fn TestsView.clip(t: TestsView) -> Option<Clip> {
+    let i = t.sel?
+    let n = t.tree.nodes[i]
+    if t.hunt is .Some(h) && h.pkg == n.pkg && h.name == n.name && h.end is .Some(.Failed { command, .. }) {
+        return .Some(Clip { text: command.clone(), what: "失敗を再現するコマンド" })
+    }
+    let run = if n.name.is_empty() { "" } else { " -run ${shell_quote(hunt_pattern(n.name))}" }
+    .Some(Clip { text: "go test -count=1$run ${shell_quote(n.pkg)}", what: "このテストを動かすコマンド" })
+}
+
+/// 選んでいる Webhook を、もう一度送るコマンド。
+pub fn HooksView.clip(h: HooksView) -> Option<Clip> {
+    if h.record is .Some(r) && r.id == h.sel {
+        let to = if h.forward.is_empty() { "http://127.0.0.1:${h.port}" } else { h.forward.clone() }
+        let text = curl_text(r, to, h.reveal) catch { BadRequest { .. } => return .None }
+        let hidden = !h.reveal && text.contains("[redacted]")
+        return .Some(Clip { text, what: if hidden { "curl のコマンド（伏せた値は [redacted] のまま）" } else { "curl のコマンド" } })
+    }
+    .None
+}
