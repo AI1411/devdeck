@@ -69,7 +69,7 @@ watch = { paths = ["cmd", "internal"], ignore = ["**/*_test.go"] }
 
 待つのは60秒までです。`{ port = 5432, timeout = 120 }` のように秒数で変えられます。時間内に準備ができないと、後のプロセスは起動しません。
 
-- `restart` は1秒、2秒、4秒と間隔を延ばして（最大30秒）起動し直します。続けて10回終わったらやめます。60秒以上動けば数え直します。`s` で止めたものは起動しません。
+- `restart` は1秒、2秒、4秒と間隔を延ばして（最大30秒）起動し直します。続けて10回終わったらやめます。60秒以上動けば数え直します。`s` で止めたものは起動しません。続けて落ちたプロセスには、`↻3` のような回数と直前の終了コードが出て、60秒動き続けるまで印が ▲ のままになります。
 - `watch.paths` はフォルダで書きます。`.git`、`node_modules`、.gitignore の対象、`ignore` に書いたものは無視します。
 
 ### 起動の前に確かめる
@@ -240,7 +240,7 @@ claude mcp add devdeck -- devdeck mcp -f /path/to/devdeck.toml
 
 ### キー操作
 
-`?` で一覧が出ます。`Ctrl-p` では、操作名とプロセス名で操作を探せます。`q` ですべて止めて終わり、もう一度押すと待たずに強制終了します。
+`?` で一覧が出ます。`Ctrl-p` では、操作名とプロセス名で操作を探せます。`q` を2回押すと、すべて止めて終わります。動いているものがなければ、1回で終わります。止まるのを待っている間にもう一度押すと、待たずに強制終了します。`X`（すべて停止）も、2回押すと止まります。
 
 ## 設計と実装タスク
 
@@ -310,6 +310,21 @@ P0 は初版、P1 は毎日使うための機能、P2〜P4 はテスト、Webhoo
 | [R29](docs/requirements.md#r29) | [#37 Lua でログの整形と集計を足す](https://github.com/AI1411/devdeck/issues/37) | R05、R15 |
 | [R30](docs/requirements.md#r30) | [#38 AI からログとテスト結果を読めるようにする](https://github.com/AI1411/devdeck/issues/38) | R15、R24 |
 | [R31](docs/requirements.md#r31) | [#39 ときどき失敗するテストを見つける](https://github.com/AI1411/devdeck/issues/39) | R17、R18 |
+
+### P6　第7段階 画面と操作の改善
+
+| 要件 | タスク | 先行要件 |
+| --- | --- | --- |
+| [R32](docs/requirements.md#r32) | [#51 終了と全停止の押し間違いを防ぐ](https://github.com/AI1411/devdeck/issues/51) | R06 |
+| [R33](docs/requirements.md#r33) | [#52 長いログを折り返して読む](https://github.com/AI1411/devdeck/issues/52) | R05、R11 |
+| [R34](docs/requirements.md#r34) | [#53 落ち続けるプロセスを見分ける](https://github.com/AI1411/devdeck/issues/53) | R09 |
+| [R35](docs/requirements.md#r35) | [#54 画面の下の操作案内を充実させる](https://github.com/AI1411/devdeck/issues/54) | R14 |
+| [R36](docs/requirements.md#r36) | [#55 全プロセスのログをまとめて見る](https://github.com/AI1411/devdeck/issues/55) | R04、R05、R11 |
+| [R37](docs/requirements.md#r37) | [#56 エラーの行へ移動する](https://github.com/AI1411/devdeck/issues/56) | R05、R11 |
+| [R38](docs/requirements.md#r38) | [#57 ログ、再現コマンド、Webhook をコピーする](https://github.com/AI1411/devdeck/issues/57) | R05、R17、R20 |
+| [R39](docs/requirements.md#r39) | [#58 プロセスの URL をブラウザで開く](https://github.com/AI1411/devdeck/issues/58) | R08、R13 |
+| [R40](docs/requirements.md#r40) | [#59 コマンドパレットで今のタブの操作を先に出す](https://github.com/AI1411/devdeck/issues/59) | R14 |
+| [R41](docs/requirements.md#r41) | [#60 明るい配色を選べるようにする](https://github.com/AI1411/devdeck/issues/60) | R05 |
 
 ## ライセンス
 

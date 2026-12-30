@@ -184,7 +184,7 @@ grep -q "POST /hooks/pay" "$dir/events" || fail "MCP で出来事を読めない
 ! grep -q smoke-secret "$dir/events" || fail "MCP の答えに伏せる値が入っている"
 
 # stubborn は SIGTERM を無視するので、強制終了まで進む。
-tmux send-keys -t "$session" q
+tmux send-keys -t "$session" q q
 expect "EXIT=0"
 [ ! -e "$dir/.devdeck/devdeck.sock" ] || fail "MCP のソケットが残っている"
 ask devdeck_status '{}' | grep -q "動いていません" || fail "止まっているときの MCP の答えがおかしい"

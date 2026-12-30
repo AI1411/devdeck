@@ -49,8 +49,10 @@ pub struct App {
     pub flash: str = "",
     /// 頼まれた仕事。行う側が取り出す。
     pub asks: Vec<Ask> = [],
-    /// 次に同じキーが来たら始める。
-    priv armed: bool = false,
+    /// 確かめている操作。次に同じ操作が来たら行う。ほかのキーで取り消す。
+    priv armed: Option<Act> = .None,
+    /// 直前のキーまで確かめていた操作。
+    priv asked: Option<Act> = .None,
     /// 今の時刻。描画と `apply` の前に、外から入れる。中では時計を読まない。
     pub now: u64 = 0,
     /// 巻き戻した画面か。プロセスやアプリに働きかける操作は受け付けない。
@@ -89,6 +91,13 @@ priv fn can_stop(p: Phase) -> bool {
     }
 }
 
+/// 動いているか、起動を待っているものの数。
+pub fn App.stoppable(a: App) -> u64 {
+    let n: u64 = 0
+    for p in a.procs { if can_stop(p.phase) || p.phase.is_live() { n += 1 } }
+    n
+}
+
 pub fn App.live_count(a: App) -> u64 {
     let n: u64 = 0
     for p in a.procs { if p.phase.is_live() { n += 1 } }
@@ -121,6 +130,26 @@ priv fn measure(mut p: ProcView, table: Vec<PsRow>) {
     p.usage = usage_of(table, p.members)
 }
 
+/// `phase` に変わった後の、続けて落ちた記録。自動の再起動が続いている間だけ引き継ぐ。
+priv fn next_fall(p: ProcView, phase: Phase) -> Option<Fall> {
+    match phase {
+        .Retrying { n, how, .. } => .Some(Fall { n, how }),
+        .Stopping { .. } | .Stopped => .None,
+        .Waiting { .. } | .Starting { .. } | .Running { .. } => match p.phase {
+            .Stopped | .Exited { .. } | .Crashed { .. } | .Failed => .None,
+            _ => p.fall,
+        },
+        _ => p.fall,
+    }
+}
+
+/// これだけ動き続けたら、落ち着いたとみなす。再起動の回数を数え直すまでの時間と同じ。
+priv fn is_shaky(p: ProcView, now: u64) -> bool { p.fall is .Some(_) && now.saturating_sub(p.since_ns) < RETRY_RESET_NS }
+
+pub fn Outcome.text(o: Outcome) -> str {
+    match o { .Code(c) => "コード $c", .Signal(s) => "シグナル $s", .Unknown => "不明" }
+}
+
 /// 裏側から届いたメッセージを状態に反映する。
 pub fn App.apply(mut a: App, move msg: Msg) -> tui.Action {
     match move msg {
@@ -140,6 +169,7 @@ pub fn App.apply(mut a: App, move msg: Msg) -> tui.Action {
             if proc < a.procs.len() {
                 // 準備完了になっただけなら、動いている時間は数え直さない。
                 let same = a.procs[proc].phase.is_live() && a.procs[proc].phase.pid() == phase.pid()
+                a.procs[proc].fall = next_fall(a.procs[proc], phase)
                 a.procs[proc].phase = phase
                 if !same {
                     a.procs[proc].since_ns = a.now
@@ -257,20 +287,30 @@ pub fn App.can(a: App, act: Act) -> bool {
 
 priv fn toggle_title(p: ProcView) -> str { if can_stop(p.phase) { "停止" } else { "起動" } }
 
-/// 今使える操作だけをパレットに並べる。
-priv fn choices(a: App) -> Vec<Choice> {
-    let out: Vec<Choice> = []
-    for i in 0..a.procs.len() {
-        let name = a.procs[i].name.clone()
+/// 1つのプロセスへの操作。
+priv fn proc_choices(a: App, i: u64, mut out: Vec<Choice>) {
+    let name = a.procs[i].name.clone()
+    if !a.frozen {
         out.push(Choice { act: .Toggle, proc: .Some(i), title: "$name: ${toggle_title(a.procs[i])}", keys: "s" })
         out.push(Choice { act: .Restart, proc: .Some(i), title: "$name: 再起動", keys: "r" })
-        if i != a.selected { out.push(Choice { act: .Down, proc: .Some(i), title: "$name: ログを見る", keys: "" }) }
     }
+    if i != a.selected || a.tab != Tab.Procs { out.push(Choice { act: .Down, proc: .Some(i), title: "$name: ログを見る", keys: "" }) }
+}
+
+/// 今使える操作だけをパレットに並べる。今のタブで使うものから順に出す。
+priv fn choices(a: App) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    let common: Vec<Choice> = []
+    if a.tab == Tab.Procs { proc_choices(a, a.selected, mut out) }
     for d in a.defs {
         let per_proc = d.act == Act.Toggle || d.act == Act.Restart || d.act == Act.Down || d.act == Act.Up || d.act == Act.Palette
-        let here = d.tab is .None || (d.tab is .Some(t) && t == a.tab)
-        if here && !per_proc && a.can(d.act) { out.push(Choice { act: d.act, proc: .None, title: d.title.clone(), keys: d.keys.clone() }) }
+        if per_proc || (d.tab is .Some(t) && t != a.tab) || !a.can(d.act) { continue }
+        let c = Choice { act: d.act, proc: .None, title: d.title.clone(), keys: d.keys.clone() }
+        if d.tab is .None { common.push(move c) } else { out.push(move c) }
     }
+    if a.tab != Tab.Procs { proc_choices(a, a.selected, mut out) }
+    for c in common { out.push(c.clone()) }
+    for i in 0..a.procs.len() { if i != a.selected { proc_choices(a, i, mut out) } }
     out
 }
 
@@ -283,7 +323,7 @@ pub fn App.run_act(mut a: App, act: Act, cmds: std.sync.Channel<Cmd>) {
     let rows = a.log_rows
     let page = std.num.max<u64>(rows, 2).to_i64() - 1
     if !a.can(act) { return }
-    let armed = std.mem.replace(mut a.armed, false)
+    let sure = std.mem.replace(mut a.asked, .None) is .Some(x) && x == act
     match act {
         .Down => a.step(true),
         .Up => a.step(false),
@@ -295,11 +335,11 @@ pub fn App.run_act(mut a: App, act: Act, cmds: std.sync.Channel<Cmd>) {
         .Break => {
             if a.hooks.breaking() {
                 a.asks.push(.Hook(.StopBreak))
-            } else if armed {
+            } else if sure {
                 a.asks.push(.Hook(.Break(a.hooks.sel.clone())))
             } else {
                 // アプリの先で、本物の外部サービスが呼ばれるかもしれない。
-                a.armed = true
+                a.armed = .Some(act)
                 a.flash = "選んだ Webhook とその前の分を、並びを変えて ${a.hooks.forward} へ最大 $BREAK_TRIES 通り送ります。始めるなら、もう一度 B"
             }
         }
@@ -310,7 +350,11 @@ pub fn App.run_act(mut a: App, act: Act, cmds: std.sync.Channel<Cmd>) {
         .Toggle => { let _ = cmds.send(if can_stop(a.procs[i].phase) { Cmd.Stop(i) } else { Cmd.Start(i) }) }
         .Restart => { let _ = cmds.send(.Restart(i)) }
         .StartAll => { let _ = cmds.send(.StartAll) }
-        .StopAll => { let _ = cmds.send(.StopAll) }
+        .StopAll => {
+            if sure || a.stoppable() == 0 { let _ = cmds.send(.StopAll); return }
+            a.armed = .Some(act)
+            a.flash = "もう一度 X を押すと、${a.stoppable()}個のプロセスを止めます（Esc で戻る）"
+        }
         .RestartAll => { let _ = cmds.send(.RestartAll) }
         .PageUp => a.scroll(-page),
         .PageDown => a.scroll(page),
@@ -337,7 +381,14 @@ pub fn App.run_act(mut a: App, act: Act, cmds: std.sync.Channel<Cmd>) {
         .Rewind => a.asks.push(.Rewind),
         .Report => a.asks.push(.Report),
         .Quit => {
-            // 2回目は猶予を待たない。
+            // 押し間違いで、動いているものをすべて止めないようにする。
+            if !a.quitting && !sure && a.stoppable() > 0 {
+                a.armed = .Some(act)
+                a.mode = .Normal
+                a.flash = "もう一度 q を押すと、${a.stoppable()}個のプロセスを止めて終了します（Esc で戻る）"
+                return
+            }
+            // 止めている間の次の1回は、猶予を待たない。
             let _ = cmds.send(if a.quitting { Cmd.Kill } else { Cmd.Shutdown })
             a.quitting = true
             a.mode = .Normal
@@ -416,6 +467,8 @@ pub fn App.on_event(mut a: App, ev: terminal.Event, raw: [u8], cmds: std.sync.Ch
     let key = ev is .Key { kind, .. } && kind != terminal.KEY_RELEASE
     if !key && !(ev is .Paste { .. }) { return .None }
     a.flash = ""
+    a.asked = std.mem.replace(mut a.armed, .None)
+    if (a.asked is .Some(_)) && pressed(ev, terminal.KEY_ESCAPE) { a.asked = .None; return .Redraw }
     // どこにいても、Ctrl-c では終われるようにする。
     if pressed(ev, 'c', terminal.MOD_CTRL) { a.run_act(.Quit, cmds); return .Redraw }
     match a.mode {
@@ -474,7 +527,8 @@ priv fn detail_text(a: App, i: u64) -> str {
     let p = a.procs[i]
     match p.phase {
         .Waiting { on } => "${a.procs[on].name} の準備待ち",
-        _ => if p.phase.is_live() { usage_text(p) } else { "" },
+        .Retrying { how, .. } => "前回 ${how.text()}",
+        _ => if !p.phase.is_live() { "" } else if p.fall is .Some(f) && is_shaky(p, a.now) { "前回 ${f.how.text()}" } else { usage_text(p) },
     }
 }
 
@@ -490,7 +544,7 @@ priv fn draw_list(mut a: App, mut v: tui.View<Msg>, width: u16) {
     if rows > 0 && a.selected >= a.list_top + rows { a.list_top = a.selected - rows + 1 }
     v.col_keyed("list", width: .fixed(width), height: .Fill, clip: true) { v =>
         for i in a.list_top..std.num.min<u64>(a.list_top + rows, a.procs.len()) {
-            let (mark, pen) = phase_mark(a.procs[i].phase, th)
+            let (mark, pen) = if a.procs[i].phase.is_live() && is_shaky(a.procs[i], now) { ("▲", th.warn) } else { phase_mark(a.procs[i].phase, th) }
             let on = i == a.selected
             v.indexed(i) { v =>
                 v.col_keyed("proc", width: .Fill, height: .fixed(tall.to_u16()), padding: .x(1), selected: on,
@@ -498,6 +552,7 @@ priv fn draw_list(mut a: App, mut v: tui.View<Msg>, width: u16) {
                     v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
                         v.text(mark, foreground: pen.foreground, width: .fixed(1))
                         v.text(a.procs[i].name, width: .Fill, height: .fixed(1), foreground: th.text.foreground, bold: on)
+                        if a.procs[i].fall is .Some(f) { v.text("↻${f.n}", height: .fixed(1), foreground: th.warn.foreground) }
                         v.text(phase_text(a.procs[i], now), height: .fixed(1), foreground: pen.foreground)
                     }
                     if tall == 2 {
@@ -596,55 +651,50 @@ priv fn draw_bottom(mut a: App, mut v: tui.View<Msg>) {
             v.text("Enter 確定  Esc 取消", height: .fixed(1), foreground: th.quiet.foreground)
         }
     } else if !a.flash.is_empty() {
-        v.text(" ${a.flash}", foreground: th.accent.foreground, height: .fixed(1), width: .Fill)
-    } else if a.frozen {
-        let hints: Vec<tui.kit.KeyHint> = [
-            tui.kit.KeyHint { key: "←/→", label: "1秒ずつ" },
-            tui.kit.KeyHint { key: "[/]", label: "前後の出来事" },
-            tui.kit.KeyHint { key: "{/}", label: "最初/最後" },
-            tui.kit.KeyHint { key: "?", label: "キー操作" },
-        ]
-        if !a.detached { hints.push(tui.kit.KeyHint { key: "Esc", label: "今に戻る" }) }
-        tui.kit.key_hints(mut v, "hints", hints)
-    } else if a.tab == Tab.Db {
-        tui.kit.key_hints(mut v, "hints", [
-            tui.kit.KeyHint { key: "j/k", label: "選ぶ" },
-            tui.kit.KeyHint { key: "PgUp/PgDn", label: "送る" },
-            tui.kit.KeyHint { key: "?", label: "キー操作" },
-            tui.kit.KeyHint { key: "q", label: "終了" },
-        ])
-    } else if a.tab == Tab.Tally {
-        tui.kit.key_hints(mut v, "hints", [
-            tui.kit.KeyHint { key: "j/k", label: "送る" },
-            tui.kit.KeyHint { key: "?", label: "キー操作" },
-            tui.kit.KeyHint { key: "q", label: "終了" },
-        ])
-    } else if a.tab == Tab.Hooks {
-        tui.kit.key_hints(mut v, "hints", [
-            tui.kit.KeyHint { key: "r", label: "再送" },
-            tui.kit.KeyHint { key: "v", label: "伏せた値" },
-            tui.kit.KeyHint { key: "PgUp/PgDn", label: "送る" },
-            tui.kit.KeyHint { key: "?", label: "キー操作" },
-            tui.kit.KeyHint { key: "q", label: "終了" },
-        ])
-    } else if a.tab == Tab.Tests {
-        tui.kit.key_hints(mut v, "hints", [
-            tui.kit.KeyHint { key: "a", label: "全テスト" },
-            tui.kit.KeyHint { key: "r", label: "失敗分を再実行" },
-            tui.kit.KeyHint { key: "Enter", label: "開閉" },
-            tui.kit.KeyHint { key: "?", label: "キー操作" },
-            tui.kit.KeyHint { key: "q", label: "終了" },
-        ])
+        v.text(" ${a.flash}", foreground: if a.armed is .Some(_) { th.warn.foreground } else { th.accent.foreground }, height: .fixed(1), width: .Fill)
     } else {
-        tui.kit.key_hints(mut v, "hints", [
-            tui.kit.KeyHint { key: "s", label: "起動/停止" },
-            tui.kit.KeyHint { key: "r", label: "再起動" },
-            tui.kit.KeyHint { key: "/", label: "検索" },
-            tui.kit.KeyHint { key: "^p", label: "操作を探す" },
-            tui.kit.KeyHint { key: "?", label: "キー操作" },
-            tui.kit.KeyHint { key: "q", label: "終了" },
-        ])
+        tui.kit.key_hints(mut v, "hints", bottom_hints(a, v.width().to_u64()))
     }
+}
+
+/// 画面の下の案内。今使える操作を大事な順に、幅に入る分だけ並べる。`?` と終わり方は必ず残す。
+pub fn bottom_hints(a: App, width: u64) -> Vec<tui.kit.KeyHint> {
+    let out: Vec<tui.kit.KeyHint> = []
+    let tail: Vec<tui.kit.KeyHint> = [tui.kit.KeyHint { key: "?", label: "キー操作" }]
+    let rest: Vec<tui.kit.KeyHint> = []
+    if a.frozen {
+        out.push(tui.kit.KeyHint { key: "←/→", label: "1秒ずつ" })
+        out.push(tui.kit.KeyHint { key: "[/]", label: "前後の出来事" })
+        out.push(tui.kit.KeyHint { key: "{/}", label: "最初/最後" })
+        if !a.detached { tail.push(tui.kit.KeyHint { key: "Esc", label: "今に戻る" }) }
+    } else {
+        if a.tab == Tab.Db { rest.push(tui.kit.KeyHint { key: "j/k", label: "選ぶ" }) }
+        if a.tab == Tab.Tally { rest.push(tui.kit.KeyHint { key: "j/k", label: "送る" }) }
+        tail.push(tui.kit.KeyHint { key: "q", label: "終了" })
+    }
+    for rank in 1u8..=60 {
+        for d in a.defs {
+            if d.rank != rank || d.short.is_empty() || (d.tab is .Some(t) && t != a.tab) { continue }
+            // 巻き戻し中は、そのままの意味で使えるものが少ない。上の3つと、戻り方だけにする。
+            if a.frozen || !a.can(d.act) { continue }
+            rest.push(tui.kit.KeyHint { key: d.keys.split(" ")[0].clone(), label: d.short.clone() })
+        }
+    }
+    let used: u64 = 2
+    for h in out { used += hint_width(h) }
+    for h in tail { used += hint_width(h) }
+    for h in rest {
+        if used + hint_width(h) > width { break }
+        used += hint_width(h)
+        out.push(h.clone())
+    }
+    for h in tail { out.push(h.clone()) }
+    out
+}
+
+/// 案内1つの幅。間の空白を含む。
+priv fn hint_width(h: tui.kit.KeyHint) -> u64 {
+    ui.tokens.str_width_with(h.key, .Unicode) + 1 + ui.tokens.str_width_with(h.label, .Unicode) + 2
 }
 
 /// タブに付ける印。見ていないタブの変化にも気づけるようにする。

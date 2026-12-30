@@ -18,7 +18,7 @@ pub const RETRY_LIMIT: u32 = 10
 priv const RETRY_MAX_SECS: u64 = 30
 
 /// これだけ動き続けたら、失敗の回数を数え直す。
-priv const RETRY_RESET_NS: u64 = 60_000_000_000
+pub const RETRY_RESET_NS: u64 = 60_000_000_000
 
 /// 裏側のタスクへの指示。番号は設定ファイルに書かれた順。
 @derive(Copy, Eq, Show)
@@ -57,14 +57,14 @@ pub enum Phase {
     Exited { code: u32 },
     /// シグナルで落ちた。
     Crashed { signal: u32 },
-    /// 自動の再起動を待っている。
-    Retrying { at_ns: u64 },
+    /// 自動の再起動を待っている。`n` は続けて何回目か、`how` は直前の終わり方。
+    Retrying { at_ns: u64, n: u32, how: Outcome },
     /// 起動できなかった。
     Failed,
 }
 
 /// プロセスの終わり方。
-@derive(Copy, Eq, Hash, Show)
+@derive(Copy, Eq, Hash, Show, std.Json)
 pub enum Outcome { Code(u32), Signal(u32), Unknown }
 
 /// 外側が行うこと。並んだ順に行う。
@@ -179,6 +179,10 @@ priv fn Core.dep_state(c: Core, specs: Vec<ProcSpec>, i: u64) -> DepState {
 
 /// 次に起動するもの。起動した側は、結果を `spawned` か `spawn_failed` で知らせてから、もう一度聞く。
 pub fn Core.next_launch(mut c: Core, specs: Vec<ProcSpec>, mut out: Vec<Do>) -> Option<u64> {
+    // 手で起動し直したものは、これまでの失敗を数えない。画面にもそう伝える。
+    for i in 0..c.slots.len() {
+        if c.slots[i].wanted && c.slots[i].fails == 0 && (c.slots[i].phase is .Retrying { .. }) { c.show(i, .Stopped, mut out) }
+    }
     let changed = true
     while changed {
         changed = false
@@ -352,7 +356,7 @@ pub fn Core.finished(mut c: Core, specs: Vec<ProcSpec>, i: u64, how: Outcome, no
     let at_ns = now + secs * 1_000_000_000
     c.slots[i].retry_at = at_ns
     say(mut out, i, "$secs 秒後に再起動します（$n 回目）")
-    c.show(i, .Retrying { at_ns }, mut out)
+    c.show(i, .Retrying { at_ns, n, how }, mut out)
 }
 
 /// `n` 回目の失敗の後に待つ秒数。1、2、4…と延ばす。

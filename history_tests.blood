@@ -42,7 +42,7 @@ test "opens at the latest failure and returns to the present" {
     let _ = d.on_event(9 * SEC, key(terminal.KEY_ESCAPE), b"", cmds)
     let present = screen(mut d, 9 * SEC)
     assert present.contains("after")
-    assert !present.contains("巻き戻し")
+    assert !present.contains("◀ 巻き戻し")
 }
 
 test "moves by a second and by events" {

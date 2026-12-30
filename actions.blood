@@ -68,6 +68,16 @@ pub struct ActDef {
     pub chords: Vec<Chord>,
     /// 使えるタブ。`.None` ならどこでも。
     pub tab: Option<Tab>,
+    /// 画面の下の案内に出す短い名前。空なら出さない。
+    pub short: str = "",
+    /// 案内に出す順。幅が足りないときは、大きいものから省く。
+    pub rank: u8 = 0,
+}
+
+priv fn ActDef.hint(move d: ActDef, short: str, rank: u8) -> ActDef {
+    d.short = short.clone()
+    d.rank = rank
+    d
 }
 
 priv fn k(code: u32) -> Chord { Chord { code } }
@@ -88,18 +98,18 @@ pub fn act_defs() -> Vec<ActDef> {
     [
         def(.Down, "j ↓", "次の項目", [k('j'), k(terminal.KEY_DOWN)]),
         def(.Up, "k ↑", "前の項目", [k('k'), k(terminal.KEY_UP)]),
-        def_in(.Procs, .Toggle, "s", "起動 / 停止", [k('s')]),
-        def_in(.Procs, .Restart, "r", "再起動", [k('r')]),
-        def_in(.Tests, .Hunt, "F", "選んだテストを繰り返し、ときどき失敗しないか確かめる / やめる", [k('F')]),
-        def_in(.Procs, .StartAll, "S", "すべて起動", [k('S')]),
-        def_in(.Procs, .StopAll, "X", "すべて停止", [k('X')]),
+        def_in(.Procs, .Toggle, "s", "起動 / 停止", [k('s')]).hint("起動/停止", 10),
+        def_in(.Procs, .Restart, "r", "再起動", [k('r')]).hint("再起動", 11),
+        def_in(.Tests, .Hunt, "F", "不安定なテスト探し/やめる", [k('F')]).hint("不安定なテスト探し", 20),
+        def_in(.Procs, .StartAll, "S", "すべて起動", [k('S')]).hint("全起動", 51),
+        def_in(.Procs, .StopAll, "X", "すべて停止", [k('X')]).hint("全停止", 50),
         def_in(.Procs, .RestartAll, "R", "すべて再起動", [k('R')]),
-        def_in(.Procs, .Search, "/", "ログを検索", [k('/')]),
-        def_in(.Procs, .NextHit, "n", "次の一致", [k('n')]),
-        def_in(.Procs, .PrevHit, "N", "前の一致", [k('N')]),
-        def_in(.Procs, .Filter, "f", "一致した行だけ表示/解除", [k('f')]),
+        def_in(.Procs, .Search, "/", "ログを検索", [k('/')]).hint("検索", 12),
+        def_in(.Procs, .NextHit, "n", "次の一致", [k('n')]).hint("次の一致", 5),
+        def_in(.Procs, .PrevHit, "N", "前の一致", [k('N')]).hint("前の一致", 6),
+        def_in(.Procs, .Filter, "f", "一致した行だけ表示/解除", [k('f')]).hint("絞り込み", 7),
         def_in(.Procs, .Unsearch, "Esc", "検索をやめる", [k(terminal.KEY_ESCAPE)]),
-        def_in(.Procs, .Save, "w", "ログをファイルに保存", [k('w')]),
+        def_in(.Procs, .Save, "w", "ログをファイルに保存", [k('w')]).hint("ログ保存", 52),
         def_in(.Procs, .Clear, "c", "ログを消す", [k('c')]),
         def(.PageUp, "PgUp ^u", "前へ送る", [k(terminal.KEY_PAGE_UP), ctrl('u')]),
         def(.PageDown, "PgDn ^d", "後へ送る", [k(terminal.KEY_PAGE_DOWN), ctrl('d')]),
@@ -107,24 +117,24 @@ pub fn act_defs() -> Vec<ActDef> {
         def(.Bottom, "G", "末尾", [k('G'), k(terminal.KEY_END)]),
         def_in(.Procs, .Left, "h ←", "ログを左へ送る", [k('h'), k(terminal.KEY_LEFT)]),
         def_in(.Procs, .Right, "l →", "ログを右へ送る", [k('l'), k(terminal.KEY_RIGHT)]),
-        def_in(.Tests, .TestAll, "a", "すべてのテストを実行", [k('a')]),
-        def_in(.Tests, .TestFailed, "r", "失敗したテストを再実行", [k('r')]),
+        def_in(.Tests, .TestAll, "a", "すべてのテストを実行", [k('a')]).hint("全テスト", 10),
+        def_in(.Tests, .TestFailed, "r", "失敗したテストを再実行", [k('r')]).hint("失敗分を再実行", 11),
         def_in(.Tests, .Open, "l →", "開く", [k('l'), k(terminal.KEY_RIGHT)]),
         def_in(.Tests, .Close, "h ←", "閉じる / 親へ", [k('h'), k(terminal.KEY_LEFT)]),
-        def_in(.Tests, .OpenClose, "Enter", "開閉", [k(terminal.KEY_ENTER), k(' ')]),
-        def_in(.Hooks, .Replay, "r", "選んだ Webhook を再送", [k('r')]),
-        def_in(.Hooks, .Break, "B", "アプリが壊れる Webhook の並びを探す / やめる", [k('B')]),
-        def_in(.Hooks, .Reveal, "v", "伏せたヘッダーを表示 / 伏せる", [k('v')]),
+        def_in(.Tests, .OpenClose, "Enter", "開閉", [k(terminal.KEY_ENTER), k(' ')]).hint("開閉", 35),
+        def_in(.Hooks, .Replay, "r", "選んだ Webhook を再送", [k('r')]).hint("再送", 10),
+        def_in(.Hooks, .Break, "B", "壊れる Webhook 探し/やめる", [k('B')]).hint("壊れる並び探し", 20),
+        def_in(.Hooks, .Reveal, "v", "伏せた値を表示/伏せる", [k('v')]).hint("伏せた値", 25),
         def(.Go(.Procs), "1", "プロセスのタブ", [k('1')]),
         def(.Go(.Tests), "2", "テストのタブ", [k('2')]),
         def(.Go(.Hooks), "3", "Webhook のタブ", [k('3')]),
         def(.Go(.Db), "4", "DB のタブ", [k('4')]),
         def(.Go(.Tally), "5", "集計のタブ", [k('5')]),
-        def(.Rewind, "b", "巻き戻して見る / 今に戻る", [k('b')]),
-        def(.Report, "W", "記録をブラウザで開けるレポートに書き出す", [k('W')]),
-        def(.Palette, "^p", "コマンドパレット", [ctrl('p')]),
-        def(.Help, "?", "キー操作の一覧", [k('?')]),
-        def(.Quit, "q ^c", "すべて止めて終了（2回で強制）", [k('q'), ctrl('c')]),
+        def(.Rewind, "b", "巻き戻して見る / 今に戻る", [k('b')]).hint("巻き戻し", 40),
+        def(.Report, "W", "障害レポートを書き出す", [k('W')]).hint("レポート", 45),
+        def(.Palette, "^p", "コマンドパレット", [ctrl('p')]).hint("操作を探す", 30),
+        def(.Help, "?", "キー操作の一覧", [k('?')]).hint("キー操作", 0),
+        def(.Quit, "q ^c", "すべて止めて終了", [k('q'), ctrl('c')]).hint("終了", 0),
     ]
 }
 
