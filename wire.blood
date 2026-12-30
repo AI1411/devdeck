@@ -5,7 +5,7 @@
 namespace devdeck
 
 /// 形を変えたら増やす。
-pub const REPORT_VERSION: u32 = 1
+pub const REPORT_VERSION: u32 = 2
 
 @derive(std.Json)
 pub struct ReportProc { pub name: str, pub command: str }
@@ -29,6 +29,8 @@ pub struct ReportHead {
     /// 書き出したときに見ていたタブとプロセス。
     pub tab: Tab,
     pub selected: u64,
+    /// すべてのログを見ていたか。
+    pub merged: bool,
     /// 初めの状態を作るためだけの件数。
     pub before: u64,
     pub count: u64,
@@ -82,6 +84,13 @@ priv fn put_frame(mut out: std.bytes.Bytes, at: u64, move msg: Msg) {
     out.push_bytes(blob)
 }
 
+/// `from..to` の行。装飾は除く。
+priv fn log_bytes(b: LogBuf, from: u64, to: u64) -> Vec<u8> {
+    let out = ""
+    for n in from..to { out.push(plain_text(b.line(n))); out.push("\n") }
+    std.bytes.of_str(out)
+}
+
 /// 記録の始まりの画面を、当て直せば同じ表示になる `Msg` にする。色と使用量は残らない。
 pub fn App.as_moments(a: App) -> Vec<Moment> {
     let out: Vec<Moment> = []
@@ -89,9 +98,22 @@ pub fn App.as_moments(a: App) -> Vec<Moment> {
         let p = a.procs[i]
         let since = if p.phase.is_live() { p.since_ns } else { a.now }
         out.push(Moment { at: since, msg: .Changed { proc: i, phase: p.phase } })
-        let text = plain_log(p.log)
+        // まとめたログに残っている行は、下で届いた順に入れる。それより古い行は、まとめたログからはあふれて消える。
+        let old = p.log.complete_end()
+        for k in 0..a.all.from.len() { if a.all.from.get(k) is .Some(o) && o.proc == i { old = std.num.min<u64>(old, o.n) } }
+        if old > p.log.first() { out.push(Moment { at: a.now, msg: .Output { proc: i, bytes: log_bytes(p.log, p.log.first(), old) } }) }
+    }
+    let k: u64 = 0
+    while a.all.from.get(k) is .Some(o) {
+        // 同じプロセスから同時に届いた行は、1つにまとめる。
+        let n = o.n + 1
+        k += 1
+        while a.all.from.get(k) is .Some(next) && next.proc == o.proc && next.at == o.at && next.n == n { n += 1; k += 1 }
+        out.push(Moment { at: o.at, msg: .Output { proc: o.proc, bytes: log_bytes(a.procs[o.proc].log, o.n, n) } })
+    }
+    for i in 0..a.procs.len() {
         // 改行を待っている行は、続きが同じ行に入るようにする。
-        if p.log.complete_end() < p.log.end() && text.ends_with("\n") { text = text[0..text.len() - 1].clone() }
+        let text = a.procs[i].log.open_line()
         if !text.is_empty() { out.push(Moment { at: a.now, msg: .Output { proc: i, bytes: std.bytes.of_str(text) } }) }
     }
     if a.tests.ever {
@@ -138,14 +160,14 @@ pub fn Deck.encode(d: Deck, now: u64) -> std.bytes.Bytes {
     let h = d.history
     let before = h.base.as_moments()
     let at = if d.past is .Some(r) { r.pos } else { Rewind.open(h, d.app).pos }
-    let (tab, selected) = if d.past is .Some(r) { (r.view.tab, r.view.selected) } else { (d.app.tab, d.app.selected) }
+    let (tab, selected, merged) = if d.past is .Some(r) { (r.view.tab, r.view.selected, r.view.merged) } else { (d.app.tab, d.app.selected, d.app.merged) }
     let procs: Vec<ReportProc> = []
     for p in d.app.procs { procs.push(ReportProc { name: p.name.clone(), command: p.command.clone() }) }
     let head = ReportHead {
         version: REPORT_VERSION, source: d.app.source.clone(), procs,
         test_dir: d.app.tests.dir.clone(), hook_port: d.app.hooks.port, hook_forward: d.app.hooks.forward.clone(),
         db_env: d.app.db.env.clone(), db_label: d.app.db.label.clone(), plugins: d.app.tally.names(),
-        now, offset_ns: d.offset_ns, open_at: at.saturating_sub(h.dropped), tab, selected, before: before.len(), count: h.end() - h.dropped,
+        now, offset_ns: d.offset_ns, open_at: at.saturating_sub(h.dropped), tab, selected, merged, before: before.len(), count: h.end() - h.dropped,
     }
     let out = std.bytes.Bytes.new()
     out.push_str(std.json.encode(head))
@@ -211,6 +233,7 @@ pub fn decode_report(raw: [u8]) -> (Deck, ReportHead) fails { std.Malformed } {
     }
     let _ = deck.app.apply(.Go(head.tab))
     let _ = deck.app.apply(.Select(head.selected))
+    if head.merged { let _ = deck.app.apply(.PickAll) }
     deck.past = .Some(Rewind.at(deck.history, deck.app, head.open_at))
     (deck, head)
 }

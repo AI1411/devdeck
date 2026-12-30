@@ -10,6 +10,7 @@ pub struct Deck {
 }
 
 pub fn Deck.new(move app: App, offset_ns: i64 = 0) -> Deck {
+    app.offset_ns = offset_ns
     let history = History.new(app)
     Deck { app, history, offset_ns }
 }
@@ -63,7 +64,7 @@ pub fn Deck.apply(mut d: Deck, now: u64, move msg: Msg) -> tui.Action {
 
 /// 記録の時刻を、この地域の時刻にする。
 pub fn Deck.clock_text(d: Deck, at: u64) -> str {
-    std.time.format_civil(std.time.utc(std.time.Timestamp { ns: at.to_i64() + d.offset_ns }), "%H:%M:%S")
+    clock_at(at, d.offset_ns)
 }
 
 pub fn Deck.toggle_past(mut d: Deck) {

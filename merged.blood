@@ -1,0 +1,65 @@
+/// すべてのプロセスのログを、届いた順に並べたもの。
+///
+/// 行が改行まで届いたときに、時刻とプロセス名を付けて写す。プロセスごとのログは、
+/// 古い行を別々に捨てたり、`c` で消したりするので、番号で指すだけでは並びが欠けてしまう。
+/// 保持するのは1プロセス分と同じ行数までなので、メモリの量には上限がある。
+namespace devdeck
+
+/// 写した行の元。
+@derive(Copy)
+pub struct Origin { pub proc: u64, pub n: u64, pub at: u64 }
+
+pub struct Merged {
+    pub view: ProcView,
+    /// `view.log` の行と同じ並び。
+    pub from: std.VecDeque<Origin>,
+    /// プロセスごとの、写し終えた行の次の番号。
+    priv done: Vec<u64>,
+    /// プロセス名。見出しにするので、長さをそろえてある。
+    priv labels: Vec<str>,
+}
+
+/// 見出しに使うプロセス名の桁数の上限。
+priv const LABEL_WIDTH: u64 = 10
+
+/// プロセス名の色。隣り合うプロセスが同じ色にならないように並べる。赤はエラーに使うので入れない。
+priv const LABEL_COLORS: [u8; 10] = [6, 3, 5, 2, 4, 14, 11, 13, 10, 12]
+
+pub fn Merged.new(names: Vec<str>) -> Merged {
+    let width: u64 = 1
+    for n in names { width = std.num.max<u64>(width, std.num.min<u64>(ui.tokens.str_width_with(n, .Unicode), LABEL_WIDTH)) }
+    let labels: Vec<str> = []
+    let done: Vec<u64> = []
+    for n in names {
+        let label = plain_text(wrap_segs([Seg { text: n.clone(), style: tui.Style.plain() }], LABEL_WIDTH)[0])
+        while ui.tokens.str_width_with(label, .Unicode) < width { label.push(" ") }
+        labels.push(label)
+        done.push(0)
+    }
+    Merged { view: ProcView.new("all", ""), from: std.VecDeque.new<Origin>(), done, labels }
+}
+
+/// `i` 番のプロセスのログに新しく届いた行を写す。`clock` は `at` を表す文字。
+pub fn Merged.take(mut m: Merged, i: u64, p: ProcView, at: u64, clock: str) {
+    let end = p.log.complete_end()
+    let color = ui.tokens.PackedColor.ansi(LABEL_COLORS[i % LABEL_COLORS.len()])
+    for n in std.num.max<u64>(m.done[i], p.log.first())..end {
+        let line: Vec<Seg> = [
+            Seg { text: "$clock ", style: tui.Style { dim: true, ..tui.Style.plain() } },
+            Seg { text: "${m.labels[i]} ", style: tui.Style { foreground: color, ..tui.Style.plain() } },
+        ]
+        for s in p.log.line(n) { line.push(s.clone()) }
+        let at_line = m.view.log.end()
+        m.view.log.add(move line)
+        m.from.push_back(Origin { proc: i, n, at })
+        if p.is_err(n) { m.view.mark_error(at_line) }
+    }
+    m.done[i] = std.num.max<u64>(m.done[i], end)
+    while m.from.len() > m.view.log.end() - m.view.log.first() { let _ = m.from.pop_front() }
+    m.view.trim()
+}
+
+pub fn Merged.clear(mut m: Merged) {
+    m.view.clear_log()
+    m.from.clear()
+}

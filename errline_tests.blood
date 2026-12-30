@@ -1,0 +1,55 @@
+namespace devdeck
+
+test "finds the usual ways of writing an error" {
+    let bad: Vec<str> = [
+        "2026/12/30 12:00:00 ERROR failed to connect",
+        "[ERROR] db is down",
+        "2026-12-30 03:41:34.652 UTC [20744] ERROR:  relation \"x\" does not exist",
+        "FATAL:  role \"app\" does not exist",
+        "panic: runtime error: index out of range",
+        "npm ERR! missing script: dev",
+        "TypeError: Cannot read properties of undefined",
+        "Uncaught Error: boom",
+        "java.lang.IllegalStateException: closed",
+        "error: could not compile `app`",
+        "fatal: not a git repository",
+        "{\"time\":\"1\",\"level\":\"error\",\"msg\":\"x\"}",
+        "{\"severity\": \"ERROR\", \"message\": \"x\"}",
+        "time=1 level=error msg=\"x\"",
+        "ts=1 lvl=fatal msg=x",
+        "Traceback (most recent call last):",
+        "Error:",
+    ]
+    assert wrong(bad, true) == ""
+}
+
+test "does not count lines that only mention errors" {
+    let good: Vec<str> = [
+        "0 errors, 0 warnings",
+        "Found 0 errors. Watching for file changes.",
+        "no errors found",
+        "0 ERROR",
+        "errors: 0",
+        "error: null",
+        "Error: none",
+        "ERROR=0",
+        "{\"level\":\"info\",\"error\":null,\"msg\":\"ERROR handler ready\"}",
+        "level=info msg=\"error: retried\"",
+        "INFO retrying after ERROR",
+        "WARN error: slow",
+        "LOG:  statement: select 'ERROR'",
+        "GET /errors/500 200",
+        "std::error::Error is implemented",
+        "terror and mirrors",
+        "── 終了 (error: 1)",
+        "listening on :8080",
+        "",
+    ]
+    assert wrong(good, false) == ""
+}
+
+/// 判定が `want` にならない最初の行。
+priv fn wrong(lines: Vec<str>, want: bool) -> str {
+    for l in lines { if is_error(l) != want { return l.clone() } }
+    ""
+}

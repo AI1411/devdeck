@@ -5,6 +5,8 @@ namespace devdeck
 @derive(Copy)
 pub struct Pos {
     pub top: u64 = 0,
+    /// 折り返した行の、何行目から見せるか。
+    pub sub: u64 = 0,
     pub follow: bool = true,
 }
 
@@ -22,6 +24,8 @@ pub struct ProcView {
     pub since_ns: u64 = 0,
     pub log: LogBuf,
     pub skip: u64 = 0,
+    /// 折り返す幅。0 なら折り返さず、横に送る。
+    pub wrap: u64 = 0,
     /// 全部の行を表示しているときの位置。行番号で持つ。
     pub all_at: Pos = Pos {},
     /// 絞り込み中の位置。一致した行の何番目かで持つ。
@@ -35,6 +39,12 @@ pub struct ProcView {
     priv hits_dropped: u64 = 0,
     /// ここまでの行を照合した。
     priv scanned: u64 = 0,
+    /// エラーの行の番号。
+    priv errs: std.VecDeque<u64>,
+    /// ここまでの行を、エラーかどうか調べた。
+    priv judged: u64 = 0,
+    /// まだ見ていないエラーの行の数。
+    pub unseen: u64 = 0,
     /// プロセスグループと子孫の番号。
     pub members: Vec<u32> = [],
     pub usage: Option<Usage> = .None,
@@ -42,7 +52,7 @@ pub struct ProcView {
 }
 
 pub fn ProcView.new(name: str, command: str) -> ProcView {
-    ProcView { name: name.clone(), command: command.clone(), log: LogBuf.new(), hits: std.VecDeque.new<u64>() }
+    ProcView { name: name.clone(), command: command.clone(), log: LogBuf.new(), hits: std.VecDeque.new<u64>(), errs: std.VecDeque.new<u64>() }
 }
 
 /// すべて小文字なら、大文字と小文字を区別しない。
@@ -61,6 +71,49 @@ pub fn find_all(text: str, query: str) -> Vec<(u64, u64)> {
         at += found + query.len()
     }
     out
+}
+
+/// 新しく届いた行を、エラーかどうか調べ、検索語と照合する。
+pub fn ProcView.refresh(mut p: ProcView) {
+    let first = p.log.first()
+    let end = p.log.complete_end()
+    for n in std.num.max<u64>(p.judged, first)..end {
+        if is_error(plain_text(p.log.line(n))) { p.mark_error(n) }
+    }
+    p.judged = std.num.max<u64>(p.judged, end)
+    p.trim()
+}
+
+/// 捨てた行の印を消し、新しい行を検索語と照合する。
+pub fn ProcView.trim(mut p: ProcView) {
+    let first = p.log.first()
+    while p.errs.front() is .Some(n) && n < first { let _ = p.errs.pop_front() }
+    p.refresh_hits()
+}
+
+/// `n` 行目をエラーの行とする。
+pub fn ProcView.mark_error(mut p: ProcView, n: u64) {
+    p.errs.push_back(n)
+    p.unseen += 1
+}
+
+pub fn ProcView.error_count(p: ProcView) -> u64 { p.errs.len() }
+
+/// `n` 行目がエラーの行か。
+pub fn ProcView.is_err(p: ProcView, n: u64) -> bool {
+    let i = errors_before(p, n)
+    p.errs.get(i) is .Some(x) && x == n
+}
+
+/// `n` 行目より前にあるエラーの行の数。
+priv fn errors_before(p: ProcView, n: u64) -> u64 {
+    let low: u64 = 0
+    let high = p.errs.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if (p.errs.get(mid) ?? 0) < n { low = mid + 1 } else { high = mid }
+    }
+    low
 }
 
 /// 新しく届いた行を照合する。
@@ -133,27 +186,115 @@ pub fn draw_segs(mut v: tui.View<Msg>, segs: Vec<Seg>) {
     }
 }
 
-/// `rows` 行の表示の先頭。
-pub fn ProcView.top(p: ProcView, rows: u64) -> u64 { pos_top(p.pos(), p.first(), p.end(), rows) }
+/// 画面での位置。並びの `k` 番目の、折り返した `sub` 行目。
+@derive(Copy, Eq, Show)
+priv struct Spot { k: u64, sub: u64 }
 
-/// `delta` 行動かす。末尾に着いたら追従に戻る。
-pub fn ProcView.scroll(mut p: ProcView, delta: i64, rows: u64) {
-    p.set_pos(scroll_pos(p.pos(), delta, p.first(), p.end(), rows))
+priv fn is_before(a: Spot, b: Spot) -> bool { a.k < b.k || (a.k == b.k && a.sub < b.sub) }
+
+/// 1行を、画面の行に分ける。折り返さなければ1行。
+pub fn ProcView.rows_of(p: ProcView, segs: Vec<Seg>) -> Vec<Vec<Seg>> {
+    if p.wrap == 0 { [skip_columns(segs, p.skip)] } else { wrap_segs(segs, p.wrap) }
 }
 
-/// 表示中の並びの `k` 番目が見えるように動かす。見えていれば動かさない。
-priv fn reveal(mut p: ProcView, k: u64, rows: u64) {
-    let at = p.top(rows)
-    if k >= at && k < at + rows { return }
-    let to = std.num.max<u64>(p.first(), k.saturating_sub(rows / 2))
-    p.set_pos(Pos { top: to, follow: false })
+/// 表示中の並びの `k` 番目が、画面で何行になるか。
+priv fn tall(p: ProcView, k: u64) -> u64 {
+    if p.wrap == 0 || k >= p.end() { 1 } else { wrap_segs(p.log.line(p.line_at(k)), p.wrap).len() }
+}
+
+/// 画面の `n` 行だけ前。先頭より前には行かない。
+priv fn back(p: ProcView, from: Spot, n: u64) -> Spot {
+    if p.wrap == 0 { return Spot { k: std.num.max<u64>(p.first(), from.k.saturating_sub(n)), sub: 0 } }
+    let at = from
+    let left = n
+    while left > at.sub {
+        if at.k <= p.first() { return Spot { k: p.first(), sub: 0 } }
+        left -= at.sub + 1
+        at.k -= 1
+        at.sub = tall(p, at.k) - 1
+    }
+    at.sub -= left
+    at
+}
+
+/// 画面の `n` 行だけ後。末尾より後には行かない。
+priv fn ahead(p: ProcView, from: Spot, n: u64) -> Spot {
+    if p.wrap == 0 { return Spot { k: std.num.min<u64>(p.end(), from.k + n), sub: 0 } }
+    let at = from
+    let left = n
+    while at.k < p.end() {
+        let h = tall(p, at.k)
+        if at.sub + left < h { at.sub += left; return at }
+        left -= h - at.sub
+        at = Spot { k: at.k + 1, sub: 0 }
+    }
+    at
+}
+
+/// 末尾まで見せるときの、表示の先頭。
+priv fn lowest(p: ProcView, rows: u64) -> Spot { back(p, Spot { k: p.end(), sub: 0 }, rows) }
+
+/// `rows` 行の表示の先頭。
+priv fn start(p: ProcView, rows: u64) -> Spot {
+    let low = lowest(p, rows)
+    let at = p.pos()
+    if at.follow { return low }
+    if at.top < p.first() { return Spot { k: p.first(), sub: 0 } }
+    // 幅が変わると、折り返した行の数も変わる。
+    let s = Spot { k: at.top, sub: if at.sub == 0 { 0 } else { std.num.min<u64>(at.sub, tall(p, at.top) - 1) } }
+    if is_before(low, s) { low } else { s }
+}
+
+/// 表示の先頭が、並びの何番目の、折り返した何行目か。
+pub fn ProcView.top(p: ProcView, rows: u64) -> u64 { start(p, rows).k }
+pub fn ProcView.top_sub(p: ProcView, rows: u64) -> u64 { start(p, rows).sub }
+
+/// 画面の `delta` 行だけ動かす。末尾に着いたら追従に戻る。
+pub fn ProcView.scroll(mut p: ProcView, delta: i64, rows: u64) {
+    let low = lowest(p, rows)
+    let to = if delta < 0 { back(p, start(p, rows), delta.unsigned_abs()) } else { ahead(p, start(p, rows), delta.to_u64()) }
+    let bottom = !is_before(to, low)
+    if bottom { to = low }
+    p.set_pos(Pos { top: to.k, sub: to.sub, follow: bottom && delta >= 0 })
+}
+
+/// 並びの `k` 番目の、`byte` 文字目がある画面の行。
+priv fn spot_of(p: ProcView, k: u64, byte: u64) -> Spot {
+    if p.wrap == 0 { return Spot { k, sub: 0 } }
+    let seen: u64 = 0
+    let rows = wrap_segs(p.log.line(p.line_at(k)), p.wrap)
+    for r in 0..rows.len() {
+        seen += plain_text(rows[r]).len()
+        if byte < seen { return Spot { k, sub: r } }
+    }
+    Spot { k, sub: 0 }
+}
+
+/// その行が見えているか。
+priv fn in_sight(p: ProcView, at: Spot, rows: u64) -> bool {
+    let from = start(p, rows)
+    !is_before(at, from) && is_before(at, ahead(p, from, rows))
+}
+
+/// その行が見えるように動かす。見えていれば動かさない。
+priv fn reveal(mut p: ProcView, at: Spot, rows: u64) {
+    if in_sight(p, at, rows) { return }
+    let to = back(p, at, rows / 2)
+    p.set_pos(Pos { top: to.k, sub: to.sub, follow: false })
+}
+
+/// ログの `line` 行目の、検索語がある所を見せる。
+priv fn show_hit(mut p: ProcView, k: u64, line: u64, rows: u64) {
+    let found = find_all(plain_text(p.log.line(line)), p.query)
+    let at = spot_of(p, k, if found.is_empty() { 0 } else { found[0].0 })
+    reveal(mut p, at, rows)
 }
 
 /// 次（`forward`）か前の一致へ移る。端まで行ったら反対側に戻る。
 pub fn ProcView.jump(mut p: ProcView, forward: bool, rows: u64) {
     let n = p.hits.len()
     if n == 0 { return }
-    let here = p.cur ?? (if forward { p.line_at(p.top(rows)).saturating_sub(1) } else { p.line_at(p.top(rows)) + rows })
+    let here = p.cur ?? (if forward { p.line_at(p.top(rows)).saturating_sub(1) } else { p.line_at(ahead(p, start(p, rows), rows).k) })
     let pick: Option<u64> = .None
     for i in 0..n {
         let line = p.hits.get(i) ?? 0
@@ -163,14 +304,60 @@ pub fn ProcView.jump(mut p: ProcView, forward: bool, rows: u64) {
     let i = pick ?? (if forward { 0 } else { n - 1 })
     let line = p.hits.get(i) ?? 0
     p.cur = .Some(line)
-    reveal(mut p, if p.filter { p.hits_dropped + i } else { line }, rows)
+    show_hit(mut p, if p.filter { p.hits_dropped + i } else { line }, line, rows)
+}
+
+/// 前のエラーの行へ移る。一番古いものの次は、一番新しいものに戻る。絞り込み中なら解除する。
+pub fn ProcView.jump_error(mut p: ProcView, rows: u64) {
+    if p.errs.is_empty() { return }
+    p.filter = false
+    // 今いる行が見えていれば、そこから。見えていなければ、見えている範囲の終わりから。
+    let here = ahead(p, start(p, rows), rows).k
+    if p.cur is .Some(c) && in_sight(p, Spot { k: c, sub: 0 }, rows) { here = c }
+    let n = errors_before(p, here)
+    let line = p.errs.get(if n == 0 { p.errs.len() - 1 } else { n - 1 }) ?? 0
+    p.cur = .Some(line)
+    reveal(mut p, Spot { k: line, sub: 0 }, rows)
+}
+
+/// エラーの行の見た目。もとから色が付いている所は変えない。
+pub fn tint_error(segs: Vec<Seg>, color: ui.tokens.PackedColor, current: bool) -> Vec<Seg> {
+    let out: Vec<Seg> = []
+    for s in segs {
+        let style = s.style
+        if style.foreground.is_default() { style.foreground = color }
+        if current { style.bold = true; style.underline = true }
+        out.push(Seg { text: s.text.clone(), style })
+    }
+    out
 }
 
 /// 入力中の検索語で、見えている範囲に近い最後の一致を選ぶ。
 pub fn ProcView.jump_near(mut p: ProcView, rows: u64) {
     if p.hits.is_empty() { return }
-    p.cur = .Some(p.line_at(std.num.min<u64>(p.top(rows) + rows, p.end())))
+    p.cur = .Some(p.line_at(ahead(p, start(p, rows), rows).k))
     p.jump(false, rows)
+}
+
+/// ログの中を動く操作。
+pub fn ProcView.move_in(mut p: ProcView, act: Act, rows: u64) {
+    match act {
+        .Left => { p.skip = p.skip.saturating_sub(8) }
+        .Right => { p.skip += 8 }
+        .NextHit => p.jump(true, rows),
+        .PrevHit => p.jump(false, rows),
+        .PrevError => p.jump_error(rows),
+        .Filter => p.toggle_filter(),
+        .Unsearch => p.set_query(""),
+        _ => {}
+    }
+}
+
+/// 検索と横の位置を `b` に合わせる。
+pub fn ProcView.look_like(mut p: ProcView, b: ProcView) {
+    p.set_query(b.query)
+    if p.filter != b.filter { p.toggle_filter() }
+    p.skip = b.skip
 }
 
 /// 絞り込みを切り替える。解除すると、絞り込む前の位置に戻る。
@@ -185,6 +372,9 @@ pub fn ProcView.clear_log(mut p: ProcView) {
     p.hits.clear()
     p.hits_dropped = 0
     p.scanned = p.log.first()
+    p.errs.clear()
+    p.judged = p.log.first()
+    p.unseen = 0
     p.cur = .None
     p.all_at = Pos {}
     p.hit_at = Pos {}

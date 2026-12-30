@@ -1,0 +1,71 @@
+/// エラーの行の見分け方。
+///
+/// 決まった書き方だけを数える。見落としより、関係のない行を数えないことを優先する。
+namespace devdeck
+
+/// これがない行は、詳しく調べない。
+priv const ERROR_HINTS: [str; 7] = ["err", "fatal", "panic", "crit", "severe", "exception", "traceback"]
+
+priv fn is_word_byte(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+
+/// `at` 以降の、値として書かれた単語。引用符と記号は飛ばす。
+priv fn value_after(raw: [u8], at: u64) -> str {
+    let i = at
+    while i < raw.len() && !is_word_byte(raw[i]) && raw[i] != ',' && raw[i] != '}' { i += 1 }
+    let from = i
+    while i < raw.len() && is_word_byte(raw[i]) { i += 1 }
+    std.text.ascii_lower_str(std.text.from_utf8_lossy(raw[from..i]))
+}
+
+/// 「エラーなし」を表す値。
+priv fn is_nothing(value: str) -> bool {
+    match value { "" | "0" | "no" | "none" | "null" | "nil" | "false" | "undefined" => true, _ => false }
+}
+
+priv fn is_bad_level(value: str) -> bool {
+    match value { "error" | "err" | "fatal" | "panic" | "critical" | "crit" | "severe" | "alert" | "emerg" | "emergency" => true, _ => false }
+}
+
+pub fn is_error(text: str) -> bool {
+    // devdeck 自身のお知らせ。
+    if text.starts_with("── ") { return false }
+    let low = std.text.ascii_lower_str(text)
+    let hinted = for h in ERROR_HINTS { if low.contains(h) { break true } } else { false }
+    if !hinted { return false }
+    let raw = std.bytes.of_str(text)
+    let before = ""
+    let i: u64 = 0
+    while i < raw.len() {
+        if !is_word_byte(raw[i]) { i += 1; continue }
+        let from = i
+        while i < raw.len() && is_word_byte(raw[i]) { i += 1 }
+        let word = std.text.from_utf8_lossy(raw[from..i])
+        let next: u8 = if i < raw.len() { raw[i] } else { 0 }
+        let assigned = next == ':' || next == '=' || (next == '"' && i + 1 < raw.len() && raw[i + 1] == ':')
+        match word {
+            // ログの重さが書いてあれば、それで決める。
+            "level" | "lvl" | "severity" | "levelname" | "log_level" => { if assigned { return is_bad_level(value_after(raw, i)) } }
+            "INFO" | "DEBUG" | "TRACE" | "NOTICE" | "WARN" | "WARNING" => return false,
+            "LOG" => { if next == ':' { return false } }
+            "ERROR" | "FATAL" | "PANIC" | "CRITICAL" | "CRIT" | "SEVERE" | "ERR" => {
+                if !is_nothing(before) || before.is_empty() {
+                    if !(assigned && (next == '=' || !is_blank_after(raw, i + 1)) && is_nothing(value_after(raw, i))) { return true }
+                }
+            }
+            "Traceback" => return true,
+            _ => {
+                let named = word.ends_with("Error") || word.ends_with("Exception") || word == "error" || word == "panic" || word == "fatal"
+                let path = i + 1 < raw.len() && raw[i + 1] == ':'
+                if named && next == ':' && !path && !(!is_blank_after(raw, i + 1) && is_nothing(value_after(raw, i))) { return true }
+            }
+        }
+        before = std.text.ascii_lower_str(word)
+    }
+    false
+}
+
+/// `at` から後に、空白しかないか。
+priv fn is_blank_after(raw: [u8], at: u64) -> bool {
+    for i in at..raw.len() { if raw[i] != ' ' { return false } }
+    true
+}
