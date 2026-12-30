@@ -129,6 +129,7 @@ pub fn Deck.draw(mut d: Deck, now: u64, mut v: tui.View<Msg>) {
         r.view.draw(mut v)
         // 大きさは、今の画面に戻ったときと、プロセスへの連絡にも使う。
         d.app.log_rows = r.view.log_rows
+        d.app.light = r.view.light
         d.past = .Some(move r)
         return
     }

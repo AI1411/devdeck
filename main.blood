@@ -318,7 +318,9 @@ priv fn run_deck(file: str, cfg: Config) -> u8 needs {
     let config = tui.RunConfig { title: "devdeck", tick_ms: 1000 }
     let caps = terminal.caps_from_env()
     let mux = caps.mux
-    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, caps, config)
+    let rt = tui.Runtime.new<Msg>(80, 24, if cfg.look == Look.Light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }, caps, config)
+    // 答えない端末では、暗い配色のままになる。
+    if cfg.look == Look.Auto { rt.set_ground_follow(true) }
     let go_dir = test_dir(cfg)
     let db_url = if cfg.db_env is .Some(name) { std.sys.Env.var(name) ?? "" } else { "" }
     let deck = new_deck(file, cfg, go_dir, db_url)

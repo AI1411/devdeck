@@ -52,6 +52,10 @@ pub struct ProcSpec {
 /// 準備完了を待つ時間の既定値。
 pub const READY_TIMEOUT_NS: u64 = 60_000_000_000
 
+/// 画面の配色。`Auto` は端末の背景の色に合わせる。
+@derive(Copy, Eq, Show)
+pub enum Look { Dark, Light, Auto }
+
 /// 設定ファイル全体。
 pub struct Config {
     pub procs: Vec<ProcSpec>,
@@ -68,6 +72,7 @@ pub struct Config {
     pub mcp: bool = false,
     /// Lua のプラグインのファイル。書かれた順に使う。
     pub plugins: Vec<str> = [],
+    pub look: Look = .Dark,
 }
 
 @derive(Show)
@@ -385,6 +390,25 @@ priv fn parse_log(v: toml.Value, base_dir: str) -> str fails { ConfigError } {
     std.path.join(base_dir, dir)
 }
 
+priv fn parse_ui(v: toml.Value) -> Look fails { ConfigError } {
+    let out = Look.Dark
+    match v {
+        .Table(entries) => {
+            for e in entries {
+                if e.key != "theme" { fail bad("ui.${e.key} は知らない項目です（使えるのは theme）") }
+                out = match want_str(e.value, "ui.theme")? {
+                    "dark" => Look.Dark,
+                    "light" => Look.Light,
+                    "auto" => Look.Auto,
+                    _ => fail bad("ui.theme は \"dark\", \"light\", \"auto\" のどれかで書いてください"),
+                }
+            }
+        }
+        _ => fail bad("ui は [ui] の形で書いてください"),
+    }
+    out
+}
+
 priv fn parse_plugin(v: toml.Value, at: str, base_dir: str) -> str fails { ConfigError } {
     let file = ""
     match v {
@@ -425,6 +449,7 @@ pub fn parse_config(text: str, base_dir: str) -> Config fails { ConfigError } {
                             _ => fail bad("process は [[process]] の形で書いてください"),
                         }
                     }
+                    "ui" => { cfg.look = parse_ui(e.value)? }
                     "log" => { cfg.log_dir = .Some(parse_log(e.value, base_dir)?) }
                     "webhook" => { cfg.webhook = .Some(parse_webhook(e.value)?) }
                     "db" => { cfg.db_env = .Some(parse_db(e.value)?) }
@@ -442,7 +467,7 @@ pub fn parse_config(text: str, base_dir: str) -> Config fails { ConfigError } {
                         }
                         cfg.mcp = true
                     }
-                    _ => fail bad("${e.key} は知らない項目です（使えるのは [[process]], [log], [test], [webhook], [db], [mcp], [[plugin]]）"),
+                    _ => fail bad("${e.key} は知らない項目です（使えるのは [[process]], [log], [test], [webhook], [db], [mcp], [[plugin]], [ui]）"),
                 }
             }
         }

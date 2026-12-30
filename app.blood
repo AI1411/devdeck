@@ -70,6 +70,8 @@ pub struct App {
     pub frozen: bool = false,
     /// 書き出したレポートの中か。戻る先の「今」がない。
     pub detached: bool = false,
+    /// 明るい配色で描いたか。レポートも同じ配色にする。
+    pub light: bool = false,
     /// 上の行の右側に、いつもの表示の代わりに出す文字。
     pub banner: str = "",
     /// 直近の `ps` の結果。
@@ -842,6 +844,7 @@ priv fn draw_top(a: App, mut v: tui.View<Msg>, right: str) {
 
 pub fn App.draw(mut a: App, mut v: tui.View<Msg>) {
     let th = v.theme()
+    a.light = th.mode is .Light
     let cols = v.width()
     let rows = v.height()
     a.list_rows = rows.to_u64().saturating_sub(if a.procs.len() > 1 { 3 } else { 2 })
