@@ -104,6 +104,36 @@ log_dir = ".devdeck/logs"               # 1ファイル10MBまで、3つ残す
 
 ログには秘密情報が混ざることがあります。ファイルは本人だけが読める権限で作りますが、`.devdeck/` は .gitignore に入れてください。
 
+### コピーする、ブラウザで開く
+
+`y` で、見ているものをコピーします。
+
+| タブ | コピーするもの |
+| --- | --- |
+| プロセス | 画面に見えているログ。検索やエラーで選んだ行が見えていれば、その行だけ |
+| テスト | 選んだテストをもう一度動かすコマンド |
+| Webhook | 同じ要求を送る curl のコマンド。伏せた値は `[redacted]` のままなので、必要なら書き換えます |
+
+端末のコピー用の指示（OSC 52）を使うので、SSH の先で動かしていても、手元にコピーされます。Ghostty、kitty、WezTerm などが対応しています。iTerm2 では、設定で「Applications in terminal may access clipboard」を有効にします。tmux の中では、`set -g set-clipboard on` が必要です。macOS 標準のターミナルは対応していません。使えないときは、`w` でログを保存するか、端末の選択機能を使ってください（多くの端末では、Shift か Option を押しながら選びます）。
+
+`o` で、選んだプロセスをブラウザで開きます。開くのは、設定の `url`、`ready` の `http` の接続先、待ち受けているポートの順で決めます。ポートが複数あるときは、`url` を書いてください。
+
+```toml
+[[process]]
+name = "web"
+command = "npm run dev"
+url = "http://localhost:3000/admin"     # http か https だけ
+```
+
+### 配色
+
+```toml
+[ui]
+theme = "auto"                          # dark（既定）, light, auto
+```
+
+`auto` は、端末に背景の色を問い合わせて合わせます。答えない端末では、暗い配色になります。障害レポートも、書き出したときの配色になります。
+
 ### Go のテスト
 
 ```toml
@@ -254,7 +284,7 @@ claude mcp add devdeck -- devdeck mcp -f /path/to/devdeck.toml
 
 [要件定義](docs/requirements.md) · [詳細設計](docs/design.md) · [Issue 一覧](https://github.com/AI1411/devdeck/issues)
 
-P0 は初版、P1 は毎日使うための機能、P2〜P4 はテスト、Webhook、DB、P5 は記録と調査です。
+P0 は初版、P1 は毎日使うための機能、P2〜P4 はテスト、Webhook、DB、P5 は記録と調査、P6 は画面と操作の改善です。
 
 <a name="tasks"></a>
 

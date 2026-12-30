@@ -81,6 +81,7 @@ autostart = true                              # 既定は true
 depends_on = ["db"]                           # P1
 restart = "on-failure"                        # P1: never / on-failure / always
 watch = { paths = ["cmd", "internal"], ignore = ["**/*_test.go"] }  # P1
+url = "http://localhost:8080/"                # P6: ブラウザで開く URL
 
 [log]                                         # P1
 log_dir = ".devdeck/logs"
@@ -95,6 +96,9 @@ auto_forward = false
 
 [db]                                          # P4
 url_env = "DATABASE_URL"
+
+[ui]                                          # P6
+theme = "auto"                                # dark / light / auto
 ```
 
 各段階の項目は、その段階を実装するまで「知らない項目」としてエラーにする。設定ファイルはコマンドを実行するので、信頼できるものだけを使う。
@@ -455,7 +459,9 @@ R27 と同じ、起動の順番を決める関数を、仮の時計で進める�
 
 **ログ、再現コマンド、Webhook をコピーする**　先行要件　R05、R17、R20
 
-`y` で、端末のコピー用の指示（OSC 52）を送る。`pkg/terminal` の `clip_seq` を使えるので、macOS と Linux、SSH 先でも同じ方法になる。対応していない端末があるため、README に対応状況と、使えないときの方法を書く。
+`y` で、端末のコピー用の指示（OSC 52）を送る。`pkg/terminal` の `clip_seq` を使えるので、macOS と Linux、SSH 先でも同じ方法になる。対応していない端末があるため、README に対応状況と、使えないときの方法を書く。画面の描画と混ざらないように、画面を描くタスクから送る。
+
+選んだ行が見えていれば、その行だけにする。curl のコマンドは、値をシェルに解釈されないように引用符で囲む。本文に文字でないものや端末の操作になる文字があれば、コマンドに入れず、保存したファイルから読ませる。作り方は `copy.blood` にまとめる。
 
 [受け入れテストの条件](requirements.md#r38)
 
@@ -463,7 +469,9 @@ R27 と同じ、起動の順番を決める関数を、仮の時計で進める�
 
 **プロセスの URL をブラウザで開く**　先行要件　R08、R13
 
-`o` で、macOS では `open`、Linux では `xdg-open` を実行する。URL は、設定の `url`、`ready.http` の接続先（パスは除く）、待ち受けているポートの順で決める。
+`o` で、macOS では `open`、Linux では `xdg-open` を実行する。URL は、設定の `url`、`ready.http` の接続先（パスは除く）、待ち受けているポートの順で決める。URL は引数で渡し、シェルに解釈させない。別のアプリが動くことのないように、`http` と `https` 以外は設定の誤りにする。
+
+開くのは裏側のタスク（`openurl.blood`）で行い、2秒の間に失敗しなければ開けたとみなす。ブラウザは devdeck を閉じても残る。
 
 [受け入れテストの条件](requirements.md#r39)
 
@@ -479,7 +487,7 @@ R27 と同じ、起動の順番を決める関数を、仮の時計で進める�
 
 **明るい配色を選べるようにする**　先行要件　R05
 
-`pkg/ui` の明るい配色（`Theme.Light`）を使う。設定の `[ui] theme` で `dark`、`light`、`auto` を選ぶ。`auto` は端末に背景の色を問い合わせ、答えがなければ暗い配色にする。
+`pkg/ui` の明るい配色（`Theme.Light`）を使う。設定の `[ui] theme` で `dark`、`light`、`auto` を選ぶ。`auto` は端末に背景の色を問い合わせ、答えがなければ暗い配色にする。障害レポートには、書き出したときの明るさを入れ、画面とページの色の両方に使う。
 
 [受け入れテストの条件](requirements.md#r41)
 
