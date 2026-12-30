@@ -8,10 +8,16 @@ pub struct Pos {
     pub follow: bool = true,
 }
 
+/// 続けて落ちたこと。
+@derive(Copy, Eq, Show)
+pub struct Fall { pub n: u32, pub how: Outcome }
+
 pub struct ProcView {
     pub name: str,
     pub command: str,
     pub phase: Phase = .Stopped,
+    /// 自動で再起動した回数と、直前の終わり方。手で起動か停止をすると消える。
+    pub fall: Option<Fall> = .None,
     /// 起動を画面に反映した時刻。0 なら動いていない。
     pub since_ns: u64 = 0,
     pub log: LogBuf,

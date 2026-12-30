@@ -48,7 +48,7 @@ priv fn settle_core(mut c: Core, specs: Vec<ProcSpec>) {
         c.slots[i].started_at = if c.slots[i].live { CHECK_NOW } else { 0 }
         c.slots[i].ready_deadline = if c.slots[i].live && !c.slots[i].ready && !c.slots[i].unready { CHECK_LATER } else { 0 }
         c.slots[i].retry_at = pending(c.slots[i].retry_at)
-        if c.slots[i].phase is .Retrying { .. } { c.slots[i].phase = .Retrying { at_ns: CHECK_LATER } }
+        if c.slots[i].phase is .Retrying { .. } { c.slots[i].phase = .Retrying { at_ns: CHECK_LATER, n: 0, how: .Unknown } }
     }
 }
 

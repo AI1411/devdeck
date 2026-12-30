@@ -87,11 +87,81 @@ test "keys send the matching commands" {
     let _ = a.on_event(key('s'), b"", cmds)
     let _ = a.on_event(key('r'), b"", cmds)
     let _ = a.on_event(key('X'), b"", cmds)
+    let _ = a.on_event(key('X'), b"", cmds)
     assert sent(cmds) == [Cmd.Start(0), Cmd.Stop(0), Cmd.Restart(0), Cmd.StopAll].to_vec()
+    let _ = a.on_event(key('q'), b"", cmds)
     let _ = a.on_event(key('q'), b"", cmds)
     let _ = a.on_event(key('c', terminal.MOD_CTRL), b"", cmds)
     assert sent(cmds) == [Cmd.Shutdown, Cmd.Kill].to_vec()
     assert a.apply(.AllStopped) == tui.Action.Quit
+}
+
+test "quitting and stopping everything ask first while something runs" {
+    let a = sample_app(2)
+    let cmds = std.sync.Channel.new<Cmd>(0)
+    defer std.sync.Channel.release(move cmds)
+    let _ = a.apply(.Changed { proc: 0, phase: .Running { pid: 1 } })
+    let _ = a.apply(.Changed { proc: 1, phase: .Retrying { at_ns: 5, n: 1, how: .Code(1) } })
+    let _ = a.on_event(key('q'), b"", cmds)
+    let t = tui.TestApp.new<Msg>(80, 24)
+    t.draw { mut v => a.draw(mut v) }
+    assert t.contains("もう一度 q を押すと、2個のプロセスを止めて終了します")
+    // Esc は取り消すだけ。別の操作でも取り消される。
+    let _ = a.on_event(key(terminal.KEY_ESCAPE), b"", cmds)
+    let _ = a.on_event(key('q'), b"", cmds)
+    let _ = a.on_event(key('X'), b"", cmds)
+    let _ = a.on_event(key('q'), b"", cmds)
+    let _ = a.on_event(key('j'), b"", cmds)
+    assert sent(cmds).is_empty()
+    assert !a.quitting
+    let _ = a.on_event(key('c', terminal.MOD_CTRL), b"", cmds)
+    let _ = a.on_event(key('q'), b"", cmds)
+    assert sent(cmds) == [Cmd.Shutdown].to_vec()
+    // 動いているものがなければ、確かめずに終わる。
+    let idle = sample_app(1)
+    let _ = idle.on_event(key('q'), b"", cmds)
+    assert sent(cmds) == [Cmd.Shutdown].to_vec()
+}
+
+test "a process that keeps falling over does not look healthy" {
+    let a = sample_app(2)
+    let t = tui.TestApp.new<Msg>(80, 24)
+    a.now = 1_000_000_000
+    let _ = a.apply(.Changed { proc: 0, phase: .Running { pid: 1 } })
+    let _ = a.apply(.Changed { proc: 0, phase: .Retrying { at_ns: 3_000_000_000, n: 4, how: .Code(2) } })
+    t.draw { mut v => a.draw(mut v) }
+    assert t.row(1).contains("↻4")
+    assert t.row(2).contains("前回 コード 2")
+    a.now = 3_000_000_000
+    let _ = a.apply(.Changed { proc: 0, phase: .Waiting { on: 1 } })
+    let _ = a.apply(.Changed { proc: 0, phase: .Starting { pid: 2 } })
+    let _ = a.apply(.Changed { proc: 0, phase: .Running { pid: 2 } })
+    t.draw { mut v => a.draw(mut v) }
+    assert t.row(1).contains("▲ proc0")
+    assert t.row(1).contains("↻4")
+    assert t.row(2).contains("前回 コード 2")
+    // 落ち着いたら、いつもの印に戻す。回数は残す。
+    a.now = 3_000_000_000 + RETRY_RESET_NS
+    t.draw { mut v => a.draw(mut v) }
+    assert t.row(1).contains("● proc0")
+    assert t.row(1).contains("↻4")
+    // 手で止めるか、終わった後に起動すると消える。
+    let _ = a.apply(.Changed { proc: 0, phase: .Stopping { pid: 2 } })
+    t.draw { mut v => a.draw(mut v) }
+    assert !t.row(1).contains("↻")
+}
+
+test "restarting by hand forgets the falls" {
+    let specs: Vec<ProcSpec> = [ProcSpec { name: "a", command: "x", cwd: "/", restart: .OnFailure }]
+    let c = Core.new(1)
+    let out: Vec<Do> = []
+    c.spawned(specs, 0, 1, 1, mut out)
+    c.parent_ended(0, false, 2, mut out)
+    c.finished(specs, 0, .Signal(9), 2, mut out)
+    assert c.slots[0].phase is .Retrying { n: 1, how: .Signal(9), .. }
+    c.command(specs, .Restart(0), 3, mut out)
+    assert c.next_launch(specs, mut out) is .Some(0)
+    assert c.slots[0].phase == .Stopped
 }
 
 test "help opens and any key closes it without acting" {
@@ -125,7 +195,7 @@ test "shows what a waiting process waits for" {
     let a = sample_app(3)
     let _ = a.apply(.Changed { proc: 0, phase: .Starting { pid: 5 } })
     let _ = a.apply(.Changed { proc: 1, phase: .Waiting { on: 0 } })
-    let _ = a.apply(.Changed { proc: 2, phase: .Retrying { at_ns: 1_500_000_000 } })
+    let _ = a.apply(.Changed { proc: 2, phase: .Retrying { at_ns: 1_500_000_000, n: 1, how: .Code(1) } })
     let t = tui.TestApp.new<Msg>(80, 24)
     t.draw { mut v => a.draw(mut v) }
     assert t.row(1).contains("準備中")

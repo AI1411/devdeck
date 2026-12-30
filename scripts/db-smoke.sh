@@ -76,7 +76,7 @@ open_deck() {
 
 close_deck() {
     ! tmux capture-pane -pt "$session" | grep -q smoke-secret || fail "パスワードが見えている"
-    tmux send-keys -t "$session" q
+    tmux send-keys -t "$session" q q
     expect "EXIT=0"
     tmux kill-session -t "$session"
 }
