@@ -114,7 +114,7 @@ log_dir = ".devdeck/logs"               # 1ファイル10MBまで、3つ残す
 | テスト | 選んだテストをもう一度動かすコマンド |
 | Webhook | 同じ要求を送る curl のコマンド。伏せた値は `[redacted]` のままなので、必要なら書き換えます |
 
-端末のコピー用の指示（OSC 52）を使うので、SSH の先で動かしていても、手元にコピーされます。Ghostty、kitty、WezTerm などが対応しています。iTerm2 では、設定で「Applications in terminal may access clipboard」を有効にします。tmux の中では、`set -g set-clipboard on` が必要です。macOS 標準のターミナルは対応していません。使えないときは、`w` でログを保存するか、端末の選択機能を使ってください（多くの端末では、Shift か Option を押しながら選びます）。
+端末のコピー用の指示（OSC 52）を使うので、SSH の先で動かしていても、手元にコピーされます。Ghostty、kitty、WezTerm などが対応しています。iTerm2 では、設定で「Applications in terminal may access clipboard」を有効にします。tmux の中では、`set -g set-clipboard on` が必要です。macOS 標準のターミナルなど、対応していない端末もあります。使えないときは、`w` でログを保存するか、端末の選択機能を使ってください（多くの端末では、Shift か Option を押しながら選びます）。
 
 `o` で、選んだプロセスをブラウザで開きます。開くのは、設定の `url`、`ready` の `http` の接続先、待ち受けているポートの順で決めます。ポートが複数あるときは、`url` を書いてください。
 
