@@ -310,3 +310,7 @@ P0 は初版、P1 は毎日使うための機能、P2〜P4 はテスト、Webhoo
 | [R29](docs/requirements.md#r29) | [#37 Lua でログの整形と集計を足す](https://github.com/AI1411/devdeck/issues/37) | R05、R15 |
 | [R30](docs/requirements.md#r30) | [#38 AI からログとテスト結果を読めるようにする](https://github.com/AI1411/devdeck/issues/38) | R15、R24 |
 | [R31](docs/requirements.md#r31) | [#39 ときどき失敗するテストを見つける](https://github.com/AI1411/devdeck/issues/39) | R17、R18 |
+
+## ライセンス
+
+[MIT](LICENSE)
