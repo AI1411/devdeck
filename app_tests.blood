@@ -31,12 +31,12 @@ test "shows every state with a mark and words" {
     t.draw { mut v => a.draw(mut v) }
     assert t.contains("2/6 稼働中")
     // 1プロセスに2行使う。
-    assert t.row(1).contains("● proc0")
-    assert t.row(3).contains("停止中")
-    assert t.row(5).contains("終了 3")
-    assert t.row(7).contains("SIG 11")
-    assert t.row(9).contains("起動失敗")
-    assert t.row(11).contains("○ proc5")
+    assert t.row(2).contains("● proc0")
+    assert t.row(4).contains("停止中")
+    assert t.row(6).contains("終了 3")
+    assert t.row(8).contains("SIG 11")
+    assert t.row(10).contains("起動失敗")
+    assert t.row(12).contains("○ proc5")
 }
 
 test "switches logs and keeps the scroll position of each process" {
@@ -130,25 +130,25 @@ test "a process that keeps falling over does not look healthy" {
     let _ = a.apply(.Changed { proc: 0, phase: .Running { pid: 1 } })
     let _ = a.apply(.Changed { proc: 0, phase: .Retrying { at_ns: 3_000_000_000, n: 4, how: .Code(2) } })
     t.draw { mut v => a.draw(mut v) }
-    assert t.row(1).contains("↻4")
-    assert t.row(2).contains("前回 コード 2")
+    assert t.row(2).contains("↻4")
+    assert t.row(3).contains("前回 コード 2")
     a.now = 3_000_000_000
     let _ = a.apply(.Changed { proc: 0, phase: .Waiting { on: 1 } })
     let _ = a.apply(.Changed { proc: 0, phase: .Starting { pid: 2 } })
     let _ = a.apply(.Changed { proc: 0, phase: .Running { pid: 2 } })
     t.draw { mut v => a.draw(mut v) }
-    assert t.row(1).contains("▲ proc0")
-    assert t.row(1).contains("↻4")
-    assert t.row(2).contains("前回 コード 2")
+    assert t.row(2).contains("▲ proc0")
+    assert t.row(2).contains("↻4")
+    assert t.row(3).contains("前回 コード 2")
     // 落ち着いたら、いつもの印に戻す。回数は残す。
     a.now = 3_000_000_000 + RETRY_RESET_NS
     t.draw { mut v => a.draw(mut v) }
-    assert t.row(1).contains("● proc0")
-    assert t.row(1).contains("↻4")
+    assert t.row(2).contains("● proc0")
+    assert t.row(2).contains("↻4")
     // 手で止めるか、終わった後に起動すると消える。
     let _ = a.apply(.Changed { proc: 0, phase: .Stopping { pid: 2 } })
     t.draw { mut v => a.draw(mut v) }
-    assert !t.row(1).contains("↻")
+    assert !t.row(2).contains("↻")
 }
 
 test "restarting by hand forgets the falls" {
@@ -198,9 +198,9 @@ test "shows what a waiting process waits for" {
     let _ = a.apply(.Changed { proc: 2, phase: .Retrying { at_ns: 1_500_000_000, n: 1, how: .Code(1) } })
     let t = tui.TestApp.new<Msg>(80, 24)
     t.draw { mut v => a.draw(mut v) }
-    assert t.row(1).contains("準備中")
-    assert t.row(4).contains("proc0 の準備待ち")
-    assert t.row(5).contains("再起動 ")
+    assert t.row(2).contains("準備中")
+    assert t.row(5).contains("proc0 の準備待ち")
+    assert t.row(6).contains("再起動 ")
 }
 
 priv fn type_text(mut a: App, text: str, cmds: std.sync.Channel<Cmd>) {
@@ -492,4 +492,64 @@ test "jumps back through error lines and counts the ones not seen yet" {
     a.frozen = true
     t.draw { mut v => a.draw(mut v) }
     assert !t.contains("!1")
+}
+
+test "every process's lines appear in one view, in the order they arrived" {
+    let cmds = std.sync.Channel.new<Cmd>(0)
+    defer std.sync.Channel.release(move cmds)
+    let a = sample_app(3)
+    let t = tui.TestApp.new<Msg>(100, 20)
+    a.now = 61_000_000_000
+    feed(mut a, 1, "one\nhal")
+    a.now = 62_000_000_000
+    feed(mut a, 0, "two\n")
+    a.now = 63_000_000_000
+    feed(mut a, 1, "f\n\x1b[31mERROR three\x1b[0m\n")
+    let _ = a.on_event(key('0'), b"", cmds)
+    t.draw { mut v => a.draw(mut v) }
+    assert t.row(3).contains("00:01:01 proc1 one")
+    assert t.row(4).contains("00:01:02 proc0 two")
+    assert t.row(5).contains("00:01:03 proc1 half")
+    assert t.row(6).contains("00:01:03 proc1 ERROR three")
+    // 1つを選ばないとできない操作は、何もせずに案内する。
+    let _ = a.on_event(key('s'), b"", cmds)
+    let _ = a.on_event(key('r'), b"", cmds)
+    assert sent(cmds).is_empty() && a.flash.contains("S 全起動")
+    // 検索、絞り込み、エラーへの移動。
+    a.all.view.set_query("proc1")
+    assert a.all.view.hit_count() == 3
+    let _ = a.on_event(key('f'), b"", cmds)
+    t.draw { mut v => a.draw(mut v) }
+    assert !t.contains("two")
+    let _ = a.on_event(key('e'), b"", cmds)
+    assert a.all.view.cur is .Some(n) && n == 3
+    let _ = a.on_event(key('w'), b"", cmds)
+    assert a.asks[0] is .SaveLog(.None)
+    // 消しても、プロセスごとのログは残る。
+    let _ = a.on_event(key('c'), b"", cmds)
+    feed(mut a, 2, "after\n")
+    t.draw { mut v => a.draw(mut v) }
+    assert t.contains("proc2 after") && !t.contains("proc1 one")
+    assert a.procs[1].log.end() == 3
+    // 一覧では、すべて、0、1、2 の順に並ぶ。
+    let _ = a.on_event(key('j'), b"", cmds)
+    assert !a.merged && a.selected == 0
+    let _ = a.on_event(key('k'), b"", cmds)
+    assert a.merged
+    let _ = a.on_event(key('k'), b"", cmds)
+    assert !a.merged && a.selected == 2
+}
+
+test "the merged log keeps a bounded number of lines" {
+    let a = sample_app(2)
+    feed(mut a, 0, "quiet\n")
+    let burst = ""
+    for i in 0u64..LOG_MAX_LINES + 10 { burst.push("x $i\n") }
+    feed(mut a, 1, burst)
+    assert a.all.view.log.end() - a.all.view.log.first() == LOG_MAX_LINES
+    assert a.all.from.len() == LOG_MAX_LINES
+    assert a.all.from.back() is .Some(o) && o.proc == 1 && o.n == LOG_MAX_LINES + 9
+    let one = sample_app(1)
+    feed(mut one, 0, "alone\n")
+    assert one.all.view.log.end() == 0
 }

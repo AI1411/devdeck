@@ -112,3 +112,28 @@ test "damaged reports are refused" {
         assert !ok
     }
 }
+
+test "the merged log is the same in a report, even after old records are dropped" {
+    let d = sample_deck(2)
+    for i in 0u64..30 { let _ = d.apply(i * SEC, .Output { proc: i % 2, bytes: std.bytes.of_str("line $i\n") }) }
+    let _ = d.apply(30 * SEC, .Output { proc: 0, bytes: std.bytes.of_str("open") })
+    let _ = d.app.apply(.PickAll)
+    let whole = Player.open(d.encode(31 * SEC).view_of())?
+    whole.seek(30)
+    let before = shown(mut whole)
+    assert before.contains("00:00:29 proc1 line 29") && before.contains("00:00:16 proc0 line 16")
+    d.history.limit = 1
+    let _ = d.apply(32 * SEC, .Output { proc: 0, bytes: std.bytes.of_str("ed\n") })
+    assert d.history.dropped > 0
+    let cut = Player.open(d.encode(33 * SEC).view_of())?
+    cut.seek(0)
+    assert log_part(shown(mut cut)) == log_part(before)
+    cut.seek(1)
+    assert shown(mut cut).contains("00:00:32 proc0 opened")
+}
+
+/// 見出しと案内を除いた、ログの部分。
+priv fn log_part(screen: str) -> Vec<str> {
+    let rows = screen.split("\n")
+    rows[3..rows.len() - 2].to_vec()
+}

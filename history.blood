@@ -234,7 +234,7 @@ pub fn Rewind.jump(mut r: Rewind, h: History, forward: bool) {
 /// 上の行に出す、いつの画面か。`offset_ns` は、記録の時刻を壁時計に直す差。
 pub fn Rewind.banner(r: Rewind, h: History, now: u64, offset_ns: i64) -> str {
     let at = r.view.now
-    let clock = std.time.format_civil(std.time.utc(std.time.Timestamp { ns: at.to_i64() + offset_ns }), "%H:%M:%S")
+    let clock = clock_at(at, offset_ns)
     let ago = if now > at { "（${uptime_text(now - at)}前）" } else { "" }
     let what = if r.label.is_empty() { "" } else { "  ${r.label}" }
     "◀ 巻き戻し $clock$ago$what  ${r.pos - h.dropped}/${h.end() - h.dropped}"

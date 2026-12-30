@@ -76,12 +76,18 @@ pub fn find_all(text: str, query: str) -> Vec<(u64, u64)> {
 /// 新しく届いた行を、エラーかどうか調べ、検索語と照合する。
 pub fn ProcView.refresh(mut p: ProcView) {
     let first = p.log.first()
-    while p.errs.front() is .Some(n) && n < first { let _ = p.errs.pop_front() }
     let end = p.log.complete_end()
     for n in std.num.max<u64>(p.judged, first)..end {
         if is_error(plain_text(p.log.line(n))) { p.mark_error(n) }
     }
     p.judged = std.num.max<u64>(p.judged, end)
+    p.trim()
+}
+
+/// 捨てた行の印を消し、新しい行を検索語と照合する。
+pub fn ProcView.trim(mut p: ProcView) {
+    let first = p.log.first()
+    while p.errs.front() is .Some(n) && n < first { let _ = p.errs.pop_front() }
     p.refresh_hits()
 }
 
@@ -331,6 +337,27 @@ pub fn ProcView.jump_near(mut p: ProcView, rows: u64) {
     if p.hits.is_empty() { return }
     p.cur = .Some(p.line_at(ahead(p, start(p, rows), rows).k))
     p.jump(false, rows)
+}
+
+/// ログの中を動く操作。
+pub fn ProcView.move_in(mut p: ProcView, act: Act, rows: u64) {
+    match act {
+        .Left => { p.skip = p.skip.saturating_sub(8) }
+        .Right => { p.skip += 8 }
+        .NextHit => p.jump(true, rows),
+        .PrevHit => p.jump(false, rows),
+        .PrevError => p.jump_error(rows),
+        .Filter => p.toggle_filter(),
+        .Unsearch => p.set_query(""),
+        _ => {}
+    }
+}
+
+/// 検索と横の位置を `b` に合わせる。
+pub fn ProcView.look_like(mut p: ProcView, b: ProcView) {
+    p.set_query(b.query)
+    if p.filter != b.filter { p.toggle_filter() }
+    p.skip = b.skip
 }
 
 /// 絞り込みを切り替える。解除すると、絞り込む前の位置に戻る。

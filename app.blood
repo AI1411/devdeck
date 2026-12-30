@@ -7,8 +7,8 @@ pub enum Mode { Normal, Search, Palette, Help }
 
 /// 画面の外で行う仕事。
 pub enum Ask {
-    /// このプロセスのログをファイルに書く。
-    SaveLog(u64),
+    /// このプロセスのログをファイルに書く。`.None` なら、すべてのプロセスの分。
+    SaveLog(Option<u64>),
     Test(TestCmd),
     Replay(str),
     /// 外からの質問への答え。
@@ -33,6 +33,11 @@ pub struct App {
     pub source: str,
     pub procs: Vec<ProcView>,
     pub selected: u64 = 0,
+    /// すべてのプロセスのログを見ているか。`selected` は、戻る先として残す。
+    pub merged: bool = false,
+    pub all: Merged,
+    /// `now` に足すと、この地域の壁時計になる差。
+    pub offset_ns: i64 = 0,
     pub list_top: u64 = 0,
     pub log_rows: u64 = 0,
     pub list_rows: u64 = 0,
@@ -70,7 +75,10 @@ pub struct App {
 pub fn App.new(source: str, specs: Vec<ProcSpec>) -> App {
     let procs: Vec<ProcView> = []
     for s in specs { procs.push(ProcView.new(s.name, s.command)) }
+    let names: Vec<str> = []
+    for s in specs { names.push(s.name.clone()) }
     App {
+        all: Merged.new(names),
         source: source.clone(), procs: move procs, sent_size: (0, 0), defs: act_defs(),
         search: tui.TextInputState.single_line(), palette: Palette.new([]), tests: TestsView.new(""), hooks: HooksView.new(.None), db: DbView { env: "" }, tally: TallyView.new([]),
     }
@@ -155,19 +163,33 @@ pub fn Outcome.text(o: Outcome) -> str {
     match o { .Code(c) => "コード $c", .Signal(s) => "シグナル $s", .Unknown => "不明" }
 }
 
+/// プロセスのログに書き足した後の始末。
+priv fn App.took(mut a: App, i: u64) {
+    a.procs[i].refresh()
+    if a.procs.len() > 1 { a.all.take(i, a.procs[i], a.now, clock_at(a.now, a.offset_ns)) }
+}
+
+/// 時刻を、この地域の「時:分:秒」にする。
+pub fn clock_at(at: u64, offset_ns: i64) -> str {
+    std.time.format_civil(std.time.utc(std.time.Timestamp { ns: at.to_i64() + offset_ns }), "%H:%M:%S")
+}
+
+/// 見ているログ。
+pub fn App.shown(a: App) -> view ProcView from { a } { if a.merged { a.all.view } else { a.procs[a.selected] } }
+
 /// 裏側から届いたメッセージを状態に反映する。
 pub fn App.apply(mut a: App, move msg: Msg) -> tui.Action {
     match move msg {
         .Output { proc, bytes } => {
             if proc < a.procs.len() {
                 a.procs[proc].log.push(bytes.view_of())
-                a.procs[proc].refresh()
+                a.took(proc)
             }
         }
         .Notice { proc, text } => {
             if proc < a.procs.len() {
                 a.procs[proc].log.notice(text)
-                a.procs[proc].refresh()
+                a.took(proc)
             }
         }
         .Changed { proc, phase } => {
@@ -200,7 +222,8 @@ pub fn App.apply(mut a: App, move msg: Msg) -> tui.Action {
         .AllStopped => return .Quit,
         // `Deck` が答える。
         .Ask(_) => return .None,
-        .Select(i) => { if i < a.procs.len() { a.selected = i } }
+        .Select(i) => { if i < a.procs.len() { a.selected = i; a.merged = false } }
+        .PickAll => { a.merged = a.procs.len() > 1 }
         .Go(tab) => { if a.has(tab) { a.tab = tab } }
         .Test(m) => a.tests.apply(move m),
         .PickTest(i) => a.tests.pick(i),
@@ -238,11 +261,9 @@ pub fn App.look_like(mut a: App, b: App) {
     a.log_rows = b.log_rows
     a.wrap = b.wrap
     a.list_rows = b.list_rows
-    for i in 0..a.procs.len() {
-        a.procs[i].set_query(b.procs[i].query)
-        if a.procs[i].filter != b.procs[i].filter { a.procs[i].toggle_filter() }
-        a.procs[i].skip = b.procs[i].skip
-    }
+    a.merged = b.merged
+    for i in 0..a.procs.len() { a.procs[i].look_like(b.procs[i]) }
+    a.all.view.look_like(b.all.view)
     for it in a.hooks.items { if it.id == b.hooks.sel { a.hooks.pick(b.hooks.sel); break } }
     if b.tests.sel is .Some(i) { a.tests.pick(i) }
 }
@@ -250,7 +271,7 @@ pub fn App.look_like(mut a: App, b: App) {
 /// 表示中のタブの内容を `delta` 行動かす。
 pub fn App.scroll(mut a: App, delta: i64) {
     match a.tab {
-        .Procs => a.procs[a.selected].scroll(delta, a.log_rows),
+        .Procs => { if a.merged { a.all.view.scroll(delta, a.log_rows) } else { a.procs[a.selected].scroll(delta, a.log_rows) } }
         .Tests => a.tests.scroll(delta, a.log_rows),
         .Hooks => a.hooks.scroll(delta, a.log_rows),
         .Db => a.db.scroll(delta, a.log_rows),
@@ -262,7 +283,14 @@ pub fn App.scroll(mut a: App, delta: i64) {
 priv fn App.step(mut a: App, down: bool) {
     let n = a.procs.len()
     match a.tab {
-        .Procs => { a.selected = if down { (a.selected + 1) % n } else { (a.selected + n - 1) % n } }
+        .Procs => {
+            // 2つ以上あれば、「すべて」も1つと数える。
+            let extra: u64 = if n > 1 { 1 } else { 0 }
+            let at = if a.merged { 0 } else { a.selected + extra }
+            let to = if down { (at + 1) % (n + extra) } else { (at + n + extra - 1) % (n + extra) }
+            a.merged = extra > 0 && to == 0
+            if !a.merged { a.selected = to - extra }
+        }
         .Tests => a.tests.move_by(down),
         .Hooks => a.hooks.move_by(down),
         .Db => a.db.move_by(down),
@@ -272,7 +300,7 @@ priv fn App.step(mut a: App, down: bool) {
 
 /// 今の状態で意味のある操作か。
 pub fn App.can(a: App, act: Act) -> bool {
-    let p = a.procs[a.selected]
+    let p = a.shown()
     if a.frozen && act.touches() { return false }
     match act {
         .NextHit | .PrevHit => p.hit_count() > 0,
@@ -280,6 +308,8 @@ pub fn App.can(a: App, act: Act) -> bool {
         .Filter | .Unsearch => !p.query.is_empty(),
         .Down | .Up => a.tab != Tab.Procs || a.procs.len() > 1,
         .Go(tab) => tab != a.tab && a.has(tab),
+        .Merged => !a.merged && a.procs.len() > 1,
+        .Toggle | .Restart => !a.merged,
         .Replay => !a.hooks.sel.is_empty() && !a.hooks.forward.is_empty(),
         .Break => a.hooks.breaking() || (!a.hooks.sel.is_empty() && !a.hooks.forward.is_empty()),
         .Hunt => a.tests.hunting() || a.tests.hunt_target() is .Some(_),
@@ -302,23 +332,23 @@ priv fn proc_choices(a: App, i: u64, mut out: Vec<Choice>) {
         out.push(Choice { act: .Toggle, proc: .Some(i), title: "$name: ${toggle_title(a.procs[i])}", keys: "s" })
         out.push(Choice { act: .Restart, proc: .Some(i), title: "$name: 再起動", keys: "r" })
     }
-    if i != a.selected || a.tab != Tab.Procs { out.push(Choice { act: .Down, proc: .Some(i), title: "$name: ログを見る", keys: "" }) }
+    if i != a.selected || a.merged || a.tab != Tab.Procs { out.push(Choice { act: .Down, proc: .Some(i), title: "$name: ログを見る", keys: "" }) }
 }
 
 /// 今使える操作だけをパレットに並べる。今のタブで使うものから順に出す。
 priv fn choices(a: App) -> Vec<Choice> {
     let out: Vec<Choice> = []
     let common: Vec<Choice> = []
-    if a.tab == Tab.Procs { proc_choices(a, a.selected, mut out) }
+    if a.tab == Tab.Procs && !a.merged { proc_choices(a, a.selected, mut out) }
     for d in a.defs {
         let per_proc = d.act == Act.Toggle || d.act == Act.Restart || d.act == Act.Down || d.act == Act.Up || d.act == Act.Palette
         if per_proc || (d.tab is .Some(t) && t != a.tab) || !a.can(d.act) { continue }
         let c = Choice { act: d.act, proc: .None, title: d.title.clone(), keys: d.keys.clone() }
         if d.tab is .None { common.push(move c) } else { out.push(move c) }
     }
-    if a.tab != Tab.Procs { proc_choices(a, a.selected, mut out) }
+    if a.tab != Tab.Procs && !a.merged { proc_choices(a, a.selected, mut out) }
     for c in common { out.push(c.clone()) }
-    for i in 0..a.procs.len() { if i != a.selected { proc_choices(a, i, mut out) } }
+    for i in 0..a.procs.len() { if a.merged || i != a.selected { proc_choices(a, i, mut out) } }
     out
 }
 
@@ -330,11 +360,15 @@ pub fn App.run_act(mut a: App, act: Act, cmds: std.sync.Channel<Cmd>) {
     let i = a.selected
     let rows = a.log_rows
     let page = std.num.max<u64>(rows, 2).to_i64() - 1
-    if !a.can(act) { return }
+    if !a.can(act) {
+        if a.merged && !a.frozen && (act == Act.Toggle || act == Act.Restart) { a.flash = "すべてのプロセスには、S 全起動、X 全停止、R 全再起動を使います。1つだけなら j/k で選んでください" }
+        return
+    }
     let sure = std.mem.replace(mut a.asked, .None) is .Some(x) && x == act
     match act {
         .Down => a.step(true),
         .Up => a.step(false),
+        .Merged => { a.merged = true },
         .Go(tab) => { a.tab = tab }
         .TestAll => a.asks.push(.Test(.All)),
         .Hunt => { if a.tests.hunting() { a.asks.push(.Test(.StopHunt)) } else if a.tests.hunt_target() is .Some(t) { a.tests.out_at = Pos { top: 0, follow: false }; a.asks.push(.Test(.Hunt(t))) } }
@@ -368,21 +402,17 @@ pub fn App.run_act(mut a: App, act: Act, cmds: std.sync.Channel<Cmd>) {
         .PageDown => a.scroll(page),
         .Top => a.scroll(-SCROLL_ALL),
         .Bottom => a.scroll(SCROLL_ALL),
-        .Left => { a.procs[i].skip = a.procs[i].skip.saturating_sub(8) }
-        .Right => { a.procs[i].skip += 8 }
         .Wrap => { a.wrap = !a.wrap }
         .Search => {
-            a.old_query = a.procs[i].query.clone()
+            a.old_query = a.shown().query.clone()
             a.search.set_text("")
             a.mode = .Search
         }
-        .NextHit => a.procs[i].jump(true, rows),
-        .PrevHit => a.procs[i].jump(false, rows),
-        .PrevError => a.procs[i].jump_error(rows),
-        .Filter => a.procs[i].toggle_filter(),
-        .Unsearch => a.procs[i].set_query(""),
-        .Save => a.asks.push(.SaveLog(i)),
-        .Clear => a.procs[i].clear_log(),
+        .Save => a.asks.push(.SaveLog(if a.merged { .None } else { .Some(i) })),
+        .Left | .Right | .NextHit | .PrevHit | .PrevError | .Filter | .Unsearch => {
+            if a.merged { a.all.view.move_in(act, rows) } else { a.procs[i].move_in(act, rows) }
+        }
+        .Clear => { if a.merged { a.all.clear() } else { a.procs[i].clear_log() } }
         .Palette => {
             a.palette = Palette.new(choices(a))
             a.mode = .Palette
@@ -420,20 +450,22 @@ priv fn type_into(mut input: tui.TextInputState, ev: terminal.Event, raw: [u8]) 
     }
 }
 
+/// 見ているログの検索語を変える。
+priv fn App.look_for(mut a: App, query: str) { if a.merged { a.all.view.set_query(query) } else { a.procs[a.selected].set_query(query) } }
+
 priv fn on_search(mut a: App, ev: terminal.Event, raw: [u8]) -> tui.Action {
-    let i = a.selected
     match type_into(mut a.search, ev, raw) {
         .Changed => {
-            a.procs[i].set_query(a.search.text())
-            a.procs[i].jump_near(a.log_rows)
+            a.look_for(a.search.text())
+            if a.merged { a.all.view.jump_near(a.log_rows) } else { a.procs[a.selected].jump_near(a.log_rows) }
         }
         .Submit => {
             // 何も入れずに確定したら、前の検索語のままにする。
-            if a.search.is_empty() { a.procs[i].set_query(a.old_query) }
+            if a.search.is_empty() { a.look_for(a.old_query) }
             a.mode = .Normal
         }
         .Cancel => {
-            a.procs[i].set_query(a.old_query)
+            a.look_for(a.old_query)
             a.mode = .Normal
         }
         _ => {}
@@ -450,7 +482,7 @@ priv fn on_palette(mut a: App, ev: terminal.Event, raw: [u8], cmds: std.sync.Cha
             a.mode = .Normal
             if a.palette.at < a.palette.found.len() {
                 let c = a.palette.all[a.palette.found[a.palette.at]].clone()
-                if c.proc is .Some(i) { a.selected = i; a.tab = .Procs }
+                if c.proc is .Some(i) { a.selected = i; a.merged = false; a.tab = .Procs }
                 // 「ログを見る」は、選ぶだけで済んでいる。
                 if !(c.act == Act.Down && c.proc is .Some(_)) { a.run_act(c.act, cmds) }
             }
@@ -560,11 +592,20 @@ priv fn draw_list(mut a: App, mut v: tui.View<Msg>, width: u16) {
     if a.selected < a.list_top { a.list_top = a.selected }
     if rows > 0 && a.selected >= a.list_top + rows { a.list_top = a.selected - rows + 1 }
     // 見えているログのエラーは、見たことにする。
-    a.procs[a.selected].unseen = 0
+    if a.merged { for i in 0..a.procs.len() { a.procs[i].unseen = 0 } } else { a.procs[a.selected].unseen = 0 }
     v.col_keyed("list", width: .fixed(width), height: .Fill, clip: true) { v =>
+        if a.procs.len() > 1 {
+            v.row_keyed("all", width: .Fill, height: .fixed(1), gap: 1, padding: .x(1), selected: a.merged,
+                background: if a.merged { th.selected } else { ui.tokens.PackedColor.default() }) { v =>
+                v.text("≡", foreground: th.accent.foreground, width: .fixed(1))
+                v.text("すべてのログ", width: .Fill, height: .fixed(1), foreground: th.text.foreground, bold: a.merged)
+                v.text("0", height: .fixed(1), foreground: th.faint.foreground)
+            }
+            v.on_click(.PickAll)
+        }
         for i in a.list_top..std.num.min<u64>(a.list_top + rows, a.procs.len()) {
             let (mark, pen) = if a.procs[i].phase.is_live() && is_shaky(a.procs[i], now) { ("▲", th.warn) } else { phase_mark(a.procs[i].phase, th) }
-            let on = i == a.selected
+            let on = i == a.selected && !a.merged
             v.indexed(i) { v =>
                 v.col_keyed("proc", width: .Fill, height: .fixed(tall.to_u16()), padding: .x(1), selected: on,
                     background: if on { th.selected } else { ui.tokens.PackedColor.default() }) { v =>
@@ -590,8 +631,9 @@ priv fn draw_list(mut a: App, mut v: tui.View<Msg>, width: u16) {
 
 priv fn draw_log(mut a: App, mut v: tui.View<Msg>) {
     let th = v.theme()
-    a.procs[a.selected].wrap = if a.wrap { log_width(v.width()) } else { 0 }
-    let p = a.procs[a.selected]
+    let width = if a.wrap { log_width(v.width()) } else { 0 }
+    if a.merged { a.all.view.wrap = width } else { a.procs[a.selected].wrap = width }
+    let p = a.shown()
     let top = p.top(a.log_rows)
     // 画面の行に分ける。先頭の行は、途中から見せることがある。
     let lines: Vec<Vec<Seg>> = []
@@ -607,9 +649,9 @@ priv fn draw_log(mut a: App, mut v: tui.View<Msg>) {
     }
     v.col_keyed("log", width: .Fill, height: .Fill, clip: true, padding: .x(1)) { v =>
         v.row(width: .Fill, height: .fixed(1), gap: 2) { v =>
-            v.text(p.name, foreground: th.title.foreground, bold: true, height: .fixed(1))
-            v.text(p.command, foreground: th.quiet.foreground, width: .Fill, height: .fixed(1))
-            if item_rows(a) == 1 { v.text(detail_text(a, a.selected), foreground: th.quiet.foreground, height: .fixed(1)) }
+            v.text(if a.merged { "すべてのログ" } else { p.name }, foreground: th.title.foreground, bold: true, height: .fixed(1))
+            v.text(if a.merged { "届いた順" } else { p.command }, foreground: th.quiet.foreground, width: .Fill, height: .fixed(1))
+            if item_rows(a) == 1 && !a.merged { v.text(detail_text(a, a.selected), foreground: th.quiet.foreground, height: .fixed(1)) }
             if !p.query.is_empty() {
                 let how = if p.filter { "絞り込み" } else { "検索" }
                 v.text("$how「${p.query}」${p.hit_count()}行", foreground: th.accent.foreground, height: .fixed(1))
@@ -774,7 +816,7 @@ pub fn App.draw(mut a: App, mut v: tui.View<Msg>) {
     let th = v.theme()
     let cols = v.width()
     let rows = v.height()
-    a.list_rows = rows.to_u64().saturating_sub(2)
+    a.list_rows = rows.to_u64().saturating_sub(if a.procs.len() > 1 { 3 } else { 2 })
     a.log_rows = rows.to_u64().saturating_sub(4)
     let live = a.live_count()
     v.col(width: .Fill, height: .Fill) { v =>

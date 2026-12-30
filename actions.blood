@@ -36,6 +36,7 @@ pub enum Act {
     Left,
     Right,
     Wrap,
+    Merged,
     Search,
     NextHit,
     PrevHit,
@@ -100,6 +101,7 @@ pub fn act_defs() -> Vec<ActDef> {
     [
         def(.Down, "j ↓", "次の項目", [k('j'), k(terminal.KEY_DOWN)]),
         def(.Up, "k ↑", "前の項目", [k('k'), k(terminal.KEY_UP)]),
+        def_in(.Procs, .Merged, "0", "すべてのログをまとめて見る", [k('0')]).hint("すべてのログ", 33),
         def_in(.Procs, .Toggle, "s", "起動 / 停止", [k('s')]).hint("起動/停止", 10),
         def_in(.Procs, .Restart, "r", "再起動", [k('r')]).hint("再起動", 11),
         def_in(.Tests, .Hunt, "F", "不安定なテスト探し/やめる", [k('F')]).hint("不安定なテスト探し", 20),

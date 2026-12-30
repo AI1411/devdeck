@@ -153,6 +153,15 @@ priv fn put(mut b: LogBuf, c: u8) {
     if (c & 0xC0u8) != 0x80u8 { b.col += 1 }
 }
 
+/// できあがった1行を追加する。`push` と混ぜて使わない。
+pub fn LogBuf.add(mut b: LogBuf, move line: Vec<Seg>) {
+    if b.lines.len() >= LOG_MAX_LINES {
+        let _ = b.lines.pop_front()
+        b.dropped += 1
+    }
+    b.lines.push_back(move line)
+}
+
 /// devdeck 自身のお知らせを1行で追加する。
 pub fn LogBuf.notice(mut b: LogBuf, text: str) {
     if has_open_line(b) { end_line(mut b) }
