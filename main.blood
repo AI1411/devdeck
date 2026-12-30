@@ -145,8 +145,17 @@ priv fn save_log(p: ProcView, nth: u64, dir: str) -> str needs { std.sys.Clock, 
 
 priv fn hook_dir(base_dir: str) -> str { std.path.join(base_dir, ".devdeck/webhooks") }
 
+/// 端末のコピー用の指示（OSC 52）を送る。画面と同じ順に端末へ届くよう、画面を描くタスクから呼ぶ。
+priv fn copy_out(c: Clip, mux: terminal.Mux) -> str needs { std.sys.Stdio } {
+    if c.text.len() > CLIP_MAX { return "大きすぎるのでコピーできません: ${c.what}" }
+    // tmux は、設定によって、直接の指示と、外の端末へ渡す指示のどちらかだけを受け付ける。
+    let seq = terminal.clip_seq(c.text)
+    if !(mux is .None) { seq.push(terminal.clip_seq_for(c.text, mux)) }
+    try { std.sys.Stdio.write_out(seq)?; "コピーしました: ${c.what}" } catch { std.sys.IoError { .. } => "コピーできませんでした" }
+}
+
 /// 画面が頼んだ仕事を行う。
-priv fn do_asks(mut d: Deck, base_dir: str, tests: std.sync.Channel<TestCmd>, replays: std.sync.Channel<HookCmd>, answers: std.sync.Channel<Answer>, db_ctl: std.sync.Channel<u8>) needs { std.sys.Clock, std.sys.Fs } {
+priv fn do_asks(mut d: Deck, base_dir: str, tests: std.sync.Channel<TestCmd>, replays: std.sync.Channel<HookCmd>, answers: std.sync.Channel<Answer>, db_ctl: std.sync.Channel<u8>, mux: terminal.Mux) needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
     let asks = std.mem.take(mut d.app.asks)
     for ask in asks {
         match ask {
@@ -160,6 +169,7 @@ priv fn do_asks(mut d: Deck, base_dir: str, tests: std.sync.Channel<TestCmd>, re
             .Tell(a) => { let _ = answers.try_send(a.clone()) }
             .Hook(cmd) => { let _ = replays.send(cmd.clone()) }
             .Test(cmd) => { let _ = tests.send(cmd.clone()) }
+            .Copy(c) => { d.app.flash = copy_out(c, mux) }
             // 画面の側で済んでいる。
             .Rewind => {}
             .RestDb => { let _ = db_ctl.try_send(1u8) }
@@ -303,7 +313,9 @@ priv fn run_deck(file: str, cfg: Config) -> u8 needs {
     let signals = open_signals()?
     defer std.sys.Signals.close(move signals) catch { e => std.sys.Stdio.eprintln("devdeck: $e") }
     let config = tui.RunConfig { title: "devdeck", tick_ms: 1000 }
-    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let caps = terminal.caps_from_env()
+    let mux = caps.mux
+    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, caps, config)
     let go_dir = test_dir(cfg)
     let db_url = if cfg.db_env is .Some(name) { std.sys.Env.var(name) ?? "" } else { "" }
     let deck = new_deck(file, cfg, go_dir, db_url)
@@ -362,7 +374,7 @@ priv fn run_deck(file: str, cfg: Config) -> u8 needs {
             { mut d, mut v =>
                 if d.app.tab == Tab.Hooks { d.app.hooks.load(hooks) }
                 // 届いたものから頼まれた仕事（外からの質問への答え）は、描く前に済ませる。
-                do_asks(mut d, base_dir, tests, replays, answers, db_ctl)
+                do_asks(mut d, base_dir, tests, replays, answers, db_ctl, mux)
                 d.draw(std.sys.Clock.now(), mut v)
                 let size = pty_size(v.width(), v.height())
                 if size != d.app.sent_size {
@@ -374,7 +386,7 @@ priv fn run_deck(file: str, cfg: Config) -> u8 needs {
             { mut d, move msg => d.apply(std.sys.Clock.now(), move msg) },
             { mut d, ev, raw =>
                 let act = d.on_event(std.sys.Clock.now(), ev, raw, cmds)
-                do_asks(mut d, base_dir, tests, replays, answers, db_ctl)
+                do_asks(mut d, base_dir, tests, replays, answers, db_ctl, mux)
                 kick.wake()
                 act
             },

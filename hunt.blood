@@ -56,7 +56,7 @@ priv fn round_args(tests: Vec<str>, seed: u64) -> Vec<str> {
 pub fn hunt_command(pkg: str, tests: Vec<str>, seed: u64) -> str {
     if tests.is_empty() { return "go test -count=1 -shuffle=$seed $pkg" }
     // 1つだけなら順番は関係ない。繰り返して待つ。
-    "go test -count=$HUNT_RUNS -failfast -run '${hunt_pattern(tests[0])}' $pkg"
+    "go test -count=$HUNT_RUNS -failfast -run ${shell_quote(hunt_pattern(tests[0]))} $pkg"
 }
 
 /// 1つ分の実行。

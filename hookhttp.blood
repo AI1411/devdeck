@@ -238,14 +238,17 @@ priv fn is_hop_header(name: str) -> bool {
     }
 }
 
+/// 要求の宛先のうち、パスから後。
+pub fn origin_target(target: str) -> str {
+    if !target.starts_with("http://") && !target.starts_with("https://") { return target.clone() }
+    let rest = target[(target.find("://") ?? 0) + 3..target.len()]
+    let slash = rest.find("/") ?? rest.len()
+    if slash < rest.len() { rest[slash..rest.len()].clone() } else { "/" }
+}
+
 /// `host:port` へ送り直す要求を作る。
 pub fn replay_request(head: HookHead, body: [u8], host: str, port: u16) -> std.bytes.Bytes {
-    let target = head.target.clone()
-    if head.target.starts_with("http://") || head.target.starts_with("https://") {
-        let rest = head.target[(head.target.find("://") ?? 0) + 3..head.target.len()]
-        let slash = rest.find("/") ?? rest.len()
-        target = if slash < rest.len() { rest[slash..rest.len()].clone() } else { "/" }
-    }
+    let target = origin_target(head.target)
     let out = std.bytes.Bytes.new()
     out.push_bytes(std.bytes.of_str("${head.method} $target HTTP/1.1\r\nHost: $host:$port\r\n"))
     for h in head.headers {
