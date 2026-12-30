@@ -461,3 +461,35 @@ priv fn log_has(rows: Vec<str>, text: str) -> bool {
     for r in rows { if r.contains(text) { return true } }
     false
 }
+
+test "jumps back through error lines and counts the ones not seen yet" {
+    let cmds = std.sync.Channel.new<Cmd>(0)
+    defer std.sync.Channel.release(move cmds)
+    let a = sample_app(2)
+    let t = tui.TestApp.new<Msg>(80, 14)
+    for i in 0u64..60 { feed(mut a, 1, if i % 20 == 5 { "ERROR no $i\n" } else { "line $i\n" }) }
+    feed(mut a, 1, "0 errors\n")
+    t.draw { mut v => a.draw(mut v) }
+    assert t.contains("!3")
+    let _ = a.on_event(key('j'), b"", cmds)
+    t.draw { mut v => a.draw(mut v) }
+    assert !t.contains("!3")
+    for n in [45u64, 25, 5, 45] {
+        let _ = a.on_event(key('e'), b"", cmds)
+        t.draw { mut v => a.draw(mut v) }
+        assert t.contains("ERROR no $n")
+        assert a.procs[1].cur is .Some(c) && c == n
+        assert !a.procs[1].pos().follow
+    }
+    // 絞り込みは解除して、全体の中で見せる。
+    a.procs[1].set_query("line")
+    a.procs[1].toggle_filter()
+    let _ = a.on_event(key('e'), b"", cmds)
+    assert !a.procs[1].filter
+    let _ = a.on_event(key('G'), b"", cmds)
+    assert a.procs[1].pos().follow
+    feed(mut a, 0, "ERROR other\n")
+    a.frozen = true
+    t.draw { mut v => a.draw(mut v) }
+    assert !t.contains("!1")
+}

@@ -39,6 +39,12 @@ pub struct ProcView {
     priv hits_dropped: u64 = 0,
     /// ここまでの行を照合した。
     priv scanned: u64 = 0,
+    /// エラーの行の番号。
+    priv errs: std.VecDeque<u64>,
+    /// ここまでの行を、エラーかどうか調べた。
+    priv judged: u64 = 0,
+    /// まだ見ていないエラーの行の数。
+    pub unseen: u64 = 0,
     /// プロセスグループと子孫の番号。
     pub members: Vec<u32> = [],
     pub usage: Option<Usage> = .None,
@@ -46,7 +52,7 @@ pub struct ProcView {
 }
 
 pub fn ProcView.new(name: str, command: str) -> ProcView {
-    ProcView { name: name.clone(), command: command.clone(), log: LogBuf.new(), hits: std.VecDeque.new<u64>() }
+    ProcView { name: name.clone(), command: command.clone(), log: LogBuf.new(), hits: std.VecDeque.new<u64>(), errs: std.VecDeque.new<u64>() }
 }
 
 /// すべて小文字なら、大文字と小文字を区別しない。
@@ -65,6 +71,43 @@ pub fn find_all(text: str, query: str) -> Vec<(u64, u64)> {
         at += found + query.len()
     }
     out
+}
+
+/// 新しく届いた行を、エラーかどうか調べ、検索語と照合する。
+pub fn ProcView.refresh(mut p: ProcView) {
+    let first = p.log.first()
+    while p.errs.front() is .Some(n) && n < first { let _ = p.errs.pop_front() }
+    let end = p.log.complete_end()
+    for n in std.num.max<u64>(p.judged, first)..end {
+        if is_error(plain_text(p.log.line(n))) { p.mark_error(n) }
+    }
+    p.judged = std.num.max<u64>(p.judged, end)
+    p.refresh_hits()
+}
+
+/// `n` 行目をエラーの行とする。
+pub fn ProcView.mark_error(mut p: ProcView, n: u64) {
+    p.errs.push_back(n)
+    p.unseen += 1
+}
+
+pub fn ProcView.error_count(p: ProcView) -> u64 { p.errs.len() }
+
+/// `n` 行目がエラーの行か。
+pub fn ProcView.is_err(p: ProcView, n: u64) -> bool {
+    let i = errors_before(p, n)
+    p.errs.get(i) is .Some(x) && x == n
+}
+
+/// `n` 行目より前にあるエラーの行の数。
+priv fn errors_before(p: ProcView, n: u64) -> u64 {
+    let low: u64 = 0
+    let high = p.errs.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if (p.errs.get(mid) ?? 0) < n { low = mid + 1 } else { high = mid }
+    }
+    low
 }
 
 /// 新しく届いた行を照合する。
@@ -258,6 +301,31 @@ pub fn ProcView.jump(mut p: ProcView, forward: bool, rows: u64) {
     show_hit(mut p, if p.filter { p.hits_dropped + i } else { line }, line, rows)
 }
 
+/// 前のエラーの行へ移る。一番古いものの次は、一番新しいものに戻る。絞り込み中なら解除する。
+pub fn ProcView.jump_error(mut p: ProcView, rows: u64) {
+    if p.errs.is_empty() { return }
+    p.filter = false
+    // 今いる行が見えていれば、そこから。見えていなければ、見えている範囲の終わりから。
+    let here = ahead(p, start(p, rows), rows).k
+    if p.cur is .Some(c) && in_sight(p, Spot { k: c, sub: 0 }, rows) { here = c }
+    let n = errors_before(p, here)
+    let line = p.errs.get(if n == 0 { p.errs.len() - 1 } else { n - 1 }) ?? 0
+    p.cur = .Some(line)
+    reveal(mut p, Spot { k: line, sub: 0 }, rows)
+}
+
+/// エラーの行の見た目。もとから色が付いている所は変えない。
+pub fn tint_error(segs: Vec<Seg>, color: ui.tokens.PackedColor, current: bool) -> Vec<Seg> {
+    let out: Vec<Seg> = []
+    for s in segs {
+        let style = s.style
+        if style.foreground.is_default() { style.foreground = color }
+        if current { style.bold = true; style.underline = true }
+        out.push(Seg { text: s.text.clone(), style })
+    }
+    out
+}
+
 /// 入力中の検索語で、見えている範囲に近い最後の一致を選ぶ。
 pub fn ProcView.jump_near(mut p: ProcView, rows: u64) {
     if p.hits.is_empty() { return }
@@ -277,6 +345,9 @@ pub fn ProcView.clear_log(mut p: ProcView) {
     p.hits.clear()
     p.hits_dropped = 0
     p.scanned = p.log.first()
+    p.errs.clear()
+    p.judged = p.log.first()
+    p.unseen = 0
     p.cur = .None
     p.all_at = Pos {}
     p.hit_at = Pos {}

@@ -161,13 +161,13 @@ pub fn App.apply(mut a: App, move msg: Msg) -> tui.Action {
         .Output { proc, bytes } => {
             if proc < a.procs.len() {
                 a.procs[proc].log.push(bytes.view_of())
-                a.procs[proc].refresh_hits()
+                a.procs[proc].refresh()
             }
         }
         .Notice { proc, text } => {
             if proc < a.procs.len() {
                 a.procs[proc].log.notice(text)
-                a.procs[proc].refresh_hits()
+                a.procs[proc].refresh()
             }
         }
         .Changed { proc, phase } => {
@@ -276,6 +276,7 @@ pub fn App.can(a: App, act: Act) -> bool {
     if a.frozen && act.touches() { return false }
     match act {
         .NextHit | .PrevHit => p.hit_count() > 0,
+        .PrevError => p.error_count() > 0,
         .Filter | .Unsearch => !p.query.is_empty(),
         .Down | .Up => a.tab != Tab.Procs || a.procs.len() > 1,
         .Go(tab) => tab != a.tab && a.has(tab),
@@ -377,6 +378,7 @@ pub fn App.run_act(mut a: App, act: Act, cmds: std.sync.Channel<Cmd>) {
         }
         .NextHit => a.procs[i].jump(true, rows),
         .PrevHit => a.procs[i].jump(false, rows),
+        .PrevError => a.procs[i].jump_error(rows),
         .Filter => a.procs[i].toggle_filter(),
         .Unsearch => a.procs[i].set_query(""),
         .Save => a.asks.push(.SaveLog(i)),
@@ -543,6 +545,13 @@ priv fn detail_text(a: App, i: u64) -> str {
 /// 一覧の1プロセスに使う行数。入り切らないときは1行にし、選択中の詳細をログの見出しに出す。
 priv fn item_rows(a: App) -> u64 { if a.procs.len() * 2 <= a.list_rows { 2 } else { 1 } }
 
+/// まだ見ていないエラーの行の数。過去の画面では、見たかどうかが分からないので出さない。
+priv fn draw_unseen(a: App, i: u64, mut v: tui.View<Msg>) {
+    let n = a.procs[i].unseen
+    if n == 0 || a.frozen { return }
+    v.text(if n > 99 { "!99+" } else { "!$n" }, height: .fixed(1), foreground: v.theme().danger.foreground, bold: true)
+}
+
 priv fn draw_list(mut a: App, mut v: tui.View<Msg>, width: u16) {
     let th = v.theme()
     let now = a.now
@@ -550,6 +559,8 @@ priv fn draw_list(mut a: App, mut v: tui.View<Msg>, width: u16) {
     let rows = a.list_rows / tall
     if a.selected < a.list_top { a.list_top = a.selected }
     if rows > 0 && a.selected >= a.list_top + rows { a.list_top = a.selected - rows + 1 }
+    // 見えているログのエラーは、見たことにする。
+    a.procs[a.selected].unseen = 0
     v.col_keyed("list", width: .fixed(width), height: .Fill, clip: true) { v =>
         for i in a.list_top..std.num.min<u64>(a.list_top + rows, a.procs.len()) {
             let (mark, pen) = if a.procs[i].phase.is_live() && is_shaky(a.procs[i], now) { ("▲", th.warn) } else { phase_mark(a.procs[i].phase, th) }
@@ -560,11 +571,15 @@ priv fn draw_list(mut a: App, mut v: tui.View<Msg>, width: u16) {
                     v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
                         v.text(mark, foreground: pen.foreground, width: .fixed(1))
                         v.text(a.procs[i].name, width: .Fill, height: .fixed(1), foreground: th.text.foreground, bold: on)
+                        if tall == 1 { draw_unseen(a, i, mut v) }
                         if a.procs[i].fall is .Some(f) { v.text("↻${f.n}", height: .fixed(1), foreground: th.warn.foreground) }
                         v.text(phase_text(a.procs[i], now), height: .fixed(1), foreground: pen.foreground)
                     }
                     if tall == 2 {
-                        v.text("  ${detail_text(a, i)}", width: .Fill, height: .fixed(1), foreground: th.quiet.foreground)
+                        v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+                            v.text("  ${detail_text(a, i)}", width: .Fill, height: .fixed(1), foreground: th.quiet.foreground)
+                            draw_unseen(a, i, mut v)
+                        }
                     }
                 }
                 v.on_click(.Select(i))
@@ -584,6 +599,7 @@ priv fn draw_log(mut a: App, mut v: tui.View<Msg>) {
     while end < p.end() && lines.len() < a.log_rows {
         let n = p.line_at(end)
         let line = p.log.line(n)
+        if p.is_err(n) { line = tint_error(line, th.danger.foreground, p.cur is .Some(c) && c == n) }
         if !p.query.is_empty() { line = highlight(line, p.query, p.cur is .Some(c) && c == n) }
         let parts = p.rows_of(line)
         for r in (if end == top { p.top_sub(a.log_rows) } else { 0 })..parts.len() { if lines.len() < a.log_rows { lines.push(parts[r].clone()) } }
