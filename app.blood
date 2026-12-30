@@ -47,6 +47,8 @@ pub struct App {
     pub palette: Palette,
     /// 下の行に出すお知らせ。次のキーで消える。
     pub flash: str = "",
+    /// 長い行を折り返すか。
+    pub wrap: bool = false,
     /// 頼まれた仕事。行う側が取り出す。
     pub asks: Vec<Ask> = [],
     /// 確かめている操作。次に同じ操作が来たら行う。ほかのキーで取り消す。
@@ -108,6 +110,9 @@ pub fn App.live_count(a: App) -> u64 {
 pub fn list_width(cols: u16) -> u16 {
     if cols >= 100 { 30 } else if cols >= 60 { 24 } else { 16 }
 }
+
+/// ログの1行に使える桁数。一覧、仕切り、左右の余白を除く。
+priv fn log_width(cols: u16) -> u64 { std.num.max<u64>(cols.to_u64().saturating_sub(list_width(cols).to_u64() + 3), 4) }
 
 /// 子プロセスに知らせる端末の大きさ。ログ欄に合わせる。
 pub fn pty_size(cols: u16, rows: u16) -> (u16, u16) {
@@ -231,6 +236,7 @@ pub fn App.look_like(mut a: App, b: App) {
     a.selected = b.selected
     a.list_top = b.list_top
     a.log_rows = b.log_rows
+    a.wrap = b.wrap
     a.list_rows = b.list_rows
     for i in 0..a.procs.len() {
         a.procs[i].set_query(b.procs[i].query)
@@ -279,7 +285,8 @@ pub fn App.can(a: App, act: Act) -> bool {
         .TestFailed => a.tests.tree.count.failed + a.tests.tree.count.broken > 0,
         .StopAll => { for q in a.procs { if can_stop(q.phase) { return true } }; false }
         .StartAll => { for q in a.procs { if !can_stop(q.phase) { return true } }; false }
-        .Left => p.skip > 0,
+        .Left => !a.wrap && p.skip > 0,
+        .Right => !a.wrap,
         .Save | .Clear => p.log.end() > p.log.first(),
         _ => true,
     }
@@ -362,6 +369,7 @@ pub fn App.run_act(mut a: App, act: Act, cmds: std.sync.Channel<Cmd>) {
         .Bottom => a.scroll(SCROLL_ALL),
         .Left => { a.procs[i].skip = a.procs[i].skip.saturating_sub(8) }
         .Right => { a.procs[i].skip += 8 }
+        .Wrap => { a.wrap = !a.wrap }
         .Search => {
             a.old_query = a.procs[i].query.clone()
             a.search.set_text("")
@@ -565,11 +573,22 @@ priv fn draw_list(mut a: App, mut v: tui.View<Msg>, width: u16) {
     }
 }
 
-priv fn draw_log(a: App, mut v: tui.View<Msg>) {
+priv fn draw_log(mut a: App, mut v: tui.View<Msg>) {
     let th = v.theme()
+    a.procs[a.selected].wrap = if a.wrap { log_width(v.width()) } else { 0 }
     let p = a.procs[a.selected]
     let top = p.top(a.log_rows)
-    let end = std.num.min<u64>(top + a.log_rows, p.end())
+    // 画面の行に分ける。先頭の行は、途中から見せることがある。
+    let lines: Vec<Vec<Seg>> = []
+    let end = top
+    while end < p.end() && lines.len() < a.log_rows {
+        let n = p.line_at(end)
+        let line = p.log.line(n)
+        if !p.query.is_empty() { line = highlight(line, p.query, p.cur is .Some(c) && c == n) }
+        let parts = p.rows_of(line)
+        for r in (if end == top { p.top_sub(a.log_rows) } else { 0 })..parts.len() { if lines.len() < a.log_rows { lines.push(parts[r].clone()) } }
+        end += 1
+    }
     v.col_keyed("log", width: .Fill, height: .Fill, clip: true, padding: .x(1)) { v =>
         v.row(width: .Fill, height: .fixed(1), gap: 2) { v =>
             v.text(p.name, foreground: th.title.foreground, bold: true, height: .fixed(1))
@@ -579,17 +598,12 @@ priv fn draw_log(a: App, mut v: tui.View<Msg>) {
                 let how = if p.filter { "絞り込み" } else { "検索" }
                 v.text("$how「${p.query}」${p.hit_count()}行", foreground: th.accent.foreground, height: .fixed(1))
             }
-            if p.skip > 0 { v.text("→${p.skip}桁", foreground: th.warn.foreground, height: .fixed(1)) }
+            if a.wrap { v.text("折り返し", foreground: th.quiet.foreground, height: .fixed(1)) }
+            if !a.wrap && p.skip > 0 { v.text("→${p.skip}桁", foreground: th.warn.foreground, height: .fixed(1)) }
             if !p.pos().follow { v.text("${end}/${p.end()}行 Gで最新へ", foreground: th.warn.foreground, height: .fixed(1)) }
         }
         v.divider(foreground: th.border)
-        for k in top..end {
-            let n = p.line_at(k)
-            let line = p.log.line(n)
-            if !p.query.is_empty() { line = highlight(line, p.query, p.cur is .Some(c) && c == n) }
-            let segs = skip_columns(line, p.skip)
-            draw_segs(mut v, segs)
-        }
+        for l in lines { draw_segs(mut v, l) }
     }
 }
 
@@ -753,7 +767,7 @@ pub fn App.draw(mut a: App, mut v: tui.View<Msg>) {
             .Procs => v.row(width: .Fill, height: .Fill) { v =>
                 draw_list(mut a, mut v, list_width(cols))
                 v.divider(axis: .Vertical, foreground: th.border)
-                draw_log(a, mut v)
+                draw_log(mut a, mut v)
             },
             .Tests => a.tests.draw(mut v),
             .Hooks => a.hooks.draw(mut v),
