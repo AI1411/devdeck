@@ -1,6 +1,6 @@
 namespace devdeck
 
-const VERSION: str = "0.2.1"
+const VERSION: str = "0.3.0"
 
 const USAGE: str = """
 使い方: devdeck [-f ファイル]

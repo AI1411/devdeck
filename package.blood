@@ -1,6 +1,6 @@
 Package {
     name: "devdeck"
-    version: "0.2.1"
+    version: "0.3.0"
     entry: "devdeck.main"
     toolchain: "0.0.26"
     ffi: Ffi {}
