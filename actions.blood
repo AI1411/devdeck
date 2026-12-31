@@ -47,6 +47,8 @@ pub enum Act {
     Clear,
     Copy,
     Browse,
+    Type,
+    Reload,
     Rewind,
     Report,
     Palette,
@@ -57,7 +59,7 @@ pub enum Act {
 /// 画面の外に働きかける操作か。巻き戻している間は使えない。
 pub fn Act.touches(a: Act) -> bool {
     match a {
-        .TestAll | .TestFailed | .Hunt | .Replay | .Break | .Toggle | .Restart | .StartAll | .StopAll | .RestartAll | .Save | .Clear | .Browse => true,
+        .TestAll | .TestFailed | .Hunt | .Replay | .Break | .Toggle | .Restart | .StartAll | .StopAll | .RestartAll | .Save | .Clear | .Browse | .Type | .Reload => true,
         _ => false,
     }
 }
@@ -116,6 +118,7 @@ pub fn act_defs() -> Vec<ActDef> {
         def_in(.Procs, .Filter, "f", "一致した行だけ表示/解除", [k('f')]).hint("絞り込み", 7),
         def_in(.Procs, .Unsearch, "Esc", "検索をやめる", [k(terminal.KEY_ESCAPE)]),
         def_in(.Procs, .PrevError, "e", "前のエラーの行", [k('e')]).hint("前のエラー", 13),
+        def_in(.Procs, .Type, "i", "プロセスに文字を入力", [k('i')]).hint("入力", 30),
         def_in(.Procs, .Save, "w", "ログをファイルに保存", [k('w')]).hint("ログ保存", 52),
         def_in(.Procs, .Clear, "c", "ログを消す", [k('c')]),
         def_in(.Procs, .Browse, "o", "ブラウザで開く", [k('o')]).hint("ブラウザ", 31),
@@ -144,6 +147,7 @@ pub fn act_defs() -> Vec<ActDef> {
         def(.Go(.Tally), "5", "集計のタブ", [k('5')]),
         def(.Rewind, "b", "巻き戻して見る / 今に戻る", [k('b')]).hint("巻き戻し", 40),
         def(.Report, "W", "障害レポートを書き出す", [k('W')]).hint("レポート", 45),
+        def(.Reload, "L", "設定を読み直す", [k('L')]).hint("設定を読み直す", 4),
         def(.Palette, "^p", "コマンドパレット", [ctrl('p')]).hint("操作を探す", 30),
         def(.Help, "?", "キー操作の一覧", [k('?')]).hint("キー操作", 0),
         def(.Quit, "q ^c", "すべて止めて終了", [k('q'), ctrl('c')]).hint("終了", 0),
