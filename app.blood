@@ -224,10 +224,6 @@ pub fn App.apply(mut a: App, move msg: Msg) -> tui.Action {
                     a.procs[proc].ports = .None
                     a.procs[proc].masked = false
                 }
-                if a.mode == Mode.Type && a.type_to == proc && !phase.is_live() {
-                    a.mode = .Normal
-                    a.flash = "${a.procs[proc].name} が終わったので、入力をやめました"
-                }
             }
         }
         .Table(rows) => {
@@ -496,15 +492,28 @@ pub fn App.run_act(mut a: App, act: Act, cmds: std.sync.Channel<Cmd>) {
     }
 }
 
+/// 貼り付けられた文字を行に分ける。1行もなければ、空の1行。
+priv fn pasted_lines(span: std.bytes.Span, raw: [u8]) -> Vec<str> {
+    let from = std.num.min<u64>(span.off.to_u64(), raw.len())
+    let to = std.num.min<u64>(from + span.len.to_u64(), raw.len())
+    let out: Vec<str> = []
+    let start = from
+    for i in from..to {
+        // 改行は、端末によって CR、LF、CRLF のどれかで届く。
+        if raw[i] != '\n' && raw[i] != '\r' { continue }
+        if !(raw[i] == '\n' && i > from && raw[i - 1] == '\r') { out.push(clean_text(raw[start..i])) }
+        start = i + 1
+    }
+    out.push(clean_text(raw[start..to]))
+    out
+}
+
 /// 入力欄にキーか貼り付けを渡す。
 priv fn type_into(mut input: tui.TextInputState, ev: terminal.Event, raw: [u8]) -> tui.InputAction {
     match ev {
         .Key { code, mods, kind, .. } => input.handle_key(tui.KeyEvent { code, mods, kind }),
         .Paste { span } => {
-            let from = std.num.min<u64>(span.off.to_u64(), raw.len())
-            let to = std.num.min<u64>(from + span.len.to_u64(), raw.len())
-            let text = clean_text(raw[from..to])
-            if input.paste(std.text.lines(text)[0]) { .Changed } else { .None }
+            if input.paste(pasted_lines(span, raw)[0]) { .Changed } else { .None }
         }
         _ => .None,
     }
@@ -535,10 +544,27 @@ priv fn on_search(mut a: App, ev: terminal.Event, raw: [u8]) -> tui.Action {
 
 priv fn on_type(mut a: App, ev: terminal.Event, raw: [u8], cmds: std.sync.Channel<Cmd>) -> tui.Action {
     let send = ""
+    // 相手が終わっても、入力の途中の文字をほかの操作と取り違えないよう、Esc を押すまで戻らない。
+    if !a.procs[a.type_to].phase.is_live() {
+        if pressed(ev, terminal.KEY_ESCAPE) || pressed(ev, 'c', terminal.MOD_CTRL) { a.mode = .Normal; a.typing.set_text("") }
+        return .Redraw
+    }
     if pressed(ev, 'c', terminal.MOD_CTRL) {
         send = "\x03"
     } else if pressed(ev, 'd', terminal.MOD_CTRL) {
         send = "\x04"
+    } else if ev is .Paste { span } && pasted_lines(span, raw).len() > 1 {
+        // 複数行の貼り付けは、端末と同じように、改行のたびに送る。最後の行は入力欄に残す。
+        let lines = pasted_lines(span, raw)
+        for i in 0..lines.len() {
+            let _ = a.typing.paste(lines[i])
+            if i + 1 < lines.len() {
+                send.push("${a.typing.text()}\r")
+                a.typing.set_text("")
+            }
+        }
+        let _ = cmds.send(.Type { proc: a.type_to, text: send })
+        return .Redraw
     } else {
         match type_into(mut a.typing, ev, raw) {
             // 端末で Enter を押したときと同じ文字を送る。
@@ -814,6 +840,8 @@ priv fn draw_bottom(mut a: App, mut v: tui.View<Msg>) {
             v.text("${a.search.text()}▏", width: .Fill, height: .fixed(1), foreground: th.text.foreground)
             v.text("Enter 確定  Esc 取消", height: .fixed(1), foreground: th.quiet.foreground)
         }
+    } else if a.mode == Mode.Type && !a.procs[a.type_to].phase.is_live() {
+        v.text(" ${a.procs[a.type_to].name} は終わっているので、入力を送れません  Esc 戻る", foreground: th.warn.foreground, height: .fixed(1), width: .Fill)
     } else if a.mode == Mode.Type {
         v.row(width: .Fill, height: .fixed(1), gap: 1, padding: .x(1)) { v =>
             v.text("${a.procs[a.type_to].name} に入力", foreground: th.accent.foreground, bold: true, height: .fixed(1))

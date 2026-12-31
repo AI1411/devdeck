@@ -601,8 +601,19 @@ test "types into the chosen process and hides what it hides" {
     let got = sent(cmds)
     assert got == [Cmd.Type { proc: 0, text: "qsX\r" }, Cmd.Type { proc: 0, text: "\x03" }, Cmd.Type { proc: 0, text: "\x04" }].to_vec()
     assert a.mode == Mode.Type && !a.quitting
+    // 複数行を貼ると、改行のたびに送り、最後の行は残す。
+    let _ = a.on_event(key('a'), b"", cmds)
+    let pasted = b"1\r\n2\n\r3"
+    let _ = a.on_event(.Paste { span: std.bytes.Span { off: 0, len: 7 } }, pasted, cmds)
+    assert sent(cmds) == [Cmd.Type { proc: 0, text: "a1\r2\r\r" }].to_vec() && a.typing.text() == "3"
+    // 途中で終わっても、打ち続けた文字はほかの操作にならない。
     let _ = a.apply(.Changed { proc: 0, phase: .Exited { code: 0 } })
-    assert a.mode == Mode.Normal && a.flash.contains("終わった")
+    for c in letters { let _ = a.on_event(key(c), b"", cmds) }
+    let _ = a.on_event(key(terminal.KEY_ENTER), b"", cmds)
+    t.draw { mut v => a.draw(mut v) }
+    assert t.contains("proc0 は終わっている") && a.mode == Mode.Type && sent(cmds).is_empty()
+    let _ = a.on_event(key(terminal.KEY_ESCAPE), b"", cmds)
+    assert a.mode == Mode.Normal
 }
 
 test "a changed config is announced and reloaded only when asked twice" {

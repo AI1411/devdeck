@@ -36,7 +36,7 @@ const USAGE: str = """
   env = { PORT = "3000" }
   autostart = false
 
-ほかの項目は README を見てください。
+ほかの項目: https://github.com/AI1411/devdeck/blob/main/docs/guide.md
 """
 
 pub enum Args {
