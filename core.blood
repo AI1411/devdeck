@@ -285,6 +285,18 @@ pub fn Core.check_grace(mut c: Core, i: u64, now: u64, mut out: Vec<Do>) {
     c.slots[i].give_up_at = now + KILL_WAIT_NS
 }
 
+/// 強制終了を頼んだのに、まだ誰か残っている。
+///
+/// 送っている最中に起動した子には届かないことがあるので、消えるまで送り直す。
+pub fn Core.kill_again(c: Core, i: u64, now: u64, mut out: Vec<Do>) {
+    if c.slots[i].give_up_at == 0 { return }
+    if c.given_up(i, now) {
+        say(mut out, i, "強制終了しても消えないプロセスが残っています（プロセスグループ ${c.slots[i].pid}）")
+    } else {
+        out.push(.Kill(i))
+    }
+}
+
 /// 消えるのを待つのをやめてよいか。
 pub fn Core.given_up(c: Core, i: u64, now: u64) -> bool { c.slots[i].give_up_at != 0 && now >= c.slots[i].give_up_at }
 

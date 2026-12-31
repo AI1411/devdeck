@@ -397,7 +397,7 @@ pub fn supervise(
     size: pty.WinSize,
     probes: std.sync.Channel<Probe>,
     log_dir: Option<str> = .None,
-) needs { pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.ProcSys, terminal.TermWakeSys } {
+) needs { pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.ProcSys, terminal.TermWakeSys } {
     let poller = pollers.recv() catch { std.sync.ChannelClosed { .. } => return }
     let sv = Supervisor { core: Core.new(specs.len()), specs: specs.clone(), slots: [], poller: move poller, size }
     for i in 0..specs.len() {
