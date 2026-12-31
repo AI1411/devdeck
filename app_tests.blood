@@ -164,6 +164,27 @@ test "restarting by hand forgets the falls" {
     assert c.slots[0].phase == .Stopped
 }
 
+test "keeps killing until the group is gone, then says what is left" {
+    let specs: Vec<ProcSpec> = [ProcSpec { name: "a", command: "x", cwd: "/" }]
+    let c = Core.new(1)
+    let out: Vec<Do> = []
+    c.spawned(specs, 0, 7, 1, mut out)
+    // 強制終了を頼む前は、何も送らない。
+    out.clear()
+    c.kill_again(0, 2, mut out)
+    assert out.is_empty()
+    c.command(specs, .Kill, 10, mut out)
+    c.check_grace(0, 10, mut out)
+    out.clear()
+    c.kill_again(0, 20, mut out)
+    c.kill_again(0, 40, mut out)
+    assert out.len() == 2 && (out[0] is .Kill(0)) && (out[1] is .Kill(0))
+    out.clear()
+    c.kill_again(0, 2_000_000_000, mut out)
+    assert out.len() == 1
+    assert out[0] is .Say { text, .. } && text.contains("グループ 7")
+}
+
 test "help opens and any key closes it without acting" {
     let a = sample_app(1)
     let cmds = std.sync.Channel.new<Cmd>(0)

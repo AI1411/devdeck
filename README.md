@@ -73,6 +73,8 @@ watch = { paths = ["cmd", "internal"], ignore = ["**/*_test.go"] }
 | `{ command = "pg_isready" }` | コマンドが0で終わったとき（1回5秒まで） |
 | `{ exit = true }` | プロセス自身が0で終わったとき。マイグレーションなどに使う |
 
+ポートが起動する前から使われていると、ログに注意が出ます。その相手の返事で準備完了になることがあるためです。
+
 待つのは60秒までです。`{ port = 5432, timeout = 120 }` のように秒数で変えられます。時間内に準備ができないと、後のプロセスは起動しません。
 
 - `restart` は1秒、2秒、4秒と間隔を延ばして（最大30秒）起動し直します。続けて10回終わったらやめます。60秒以上動けば数え直します。`s` で止めたものは起動しません。続けて落ちたプロセスには、`↻3` のような回数と直前の終了コードが出て、60秒動き続けるまで印が ▲ のままになります。
@@ -288,7 +290,7 @@ claude mcp add devdeck -- devdeck mcp -f /path/to/devdeck.toml
 
 [要件定義](docs/requirements.md) · [詳細設計](docs/design.md) · [Issue 一覧](https://github.com/AI1411/devdeck/issues)
 
-P0 は初版、P1 は毎日使うための機能、P2〜P4 はテスト、Webhook、DB、P5 は記録と調査、P6 は画面と操作の改善です。
+P0 は初版、P1 は毎日使うための機能、P2〜P4 はテスト、Webhook、DB、P5 は記録と調査、P6 は画面と操作の改善、P7 は仕上げです。
 
 <a name="tasks"></a>
 
@@ -367,6 +369,21 @@ P0 は初版、P1 は毎日使うための機能、P2〜P4 はテスト、Webhoo
 | [R39](docs/requirements.md#r39) | [#58 プロセスの URL をブラウザで開く](https://github.com/AI1411/devdeck/issues/58) | R08、R13 |
 | [R40](docs/requirements.md#r40) | [#59 コマンドパレットで今のタブの操作を先に出す](https://github.com/AI1411/devdeck/issues/59) | R14 |
 | [R41](docs/requirements.md#r41) | [#60 明るい配色を選べるようにする](https://github.com/AI1411/devdeck/issues/60) | R05 |
+
+### P7　第8段階 仕上げ
+
+| 要件 | タスク | 先行要件 |
+| --- | --- | --- |
+| [R42](docs/requirements.md#r42) | [#66 強制終了が届かなかった子プロセスを残さない](https://github.com/AI1411/devdeck/issues/66) | R03 |
+| [R43](docs/requirements.md#r43) | [#67 使われているポートを、自分の準備完了とみなさない](https://github.com/AI1411/devdeck/issues/67) | R08 |
+| [R44](docs/requirements.md#r44) | [#68 設定ファイルのひな形を作る](https://github.com/AI1411/devdeck/issues/68) | R01 |
+| [R45](docs/requirements.md#r45) | [#69 プロセスごとに停止の方法を選ぶ](https://github.com/AI1411/devdeck/issues/69) | R03 |
+| [R46](docs/requirements.md#r46) | [#70 .env のファイルを読む](https://github.com/AI1411/devdeck/issues/70) | R01 |
+| [R47](docs/requirements.md#r47) | [#71 設定を読み直す](https://github.com/AI1411/devdeck/issues/71) | R05 |
+| [R48](docs/requirements.md#r48) | [#72 プロセスに文字を入力する](https://github.com/AI1411/devdeck/issues/72) | R05 |
+| [R49](docs/requirements.md#r49) | [#73 設定の誤りを、起動する前に見つける](https://github.com/AI1411/devdeck/issues/73) | R27 |
+| [R50](docs/requirements.md#r50) | [#74 保存したデータを Git に入れない](https://github.com/AI1411/devdeck/issues/74) | R19 |
+| [R51](docs/requirements.md#r51) | [#75 初めての人に伝わる文書にする](https://github.com/AI1411/devdeck/issues/75) | R07 |
 
 ## ライセンス
 

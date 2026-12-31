@@ -29,10 +29,11 @@ priv fn timespec(ns: u64) -> std.os.Timespec {
     std.os.Timespec { sec: (ns / 1_000_000_000).to_i64(), nsec: (ns % 1_000_000_000).to_i64() }
 }
 
-priv fn port_open(port: u16) -> bool needs { std.sys.Net } {
-    for addr in loopback_addrs("localhost", port) {
+/// `host` のポートに接続できるか。
+pub fn port_open(port: u16, host: str = "localhost", timeout_ns: u64 = CONNECT_TIMEOUT_NS) -> bool needs { std.sys.Net } {
+    for addr in loopback_addrs(host, port) {
         let ok = try {
-            let fd = std.sys.Net.connect(addr, .Some(timespec(CONNECT_TIMEOUT_NS)))?
+            let fd = std.sys.Net.connect(addr, .Some(timespec(timeout_ns)))?
             std.sys.Net.close_quiet(move fd)
             true
         } catch { std.sys.IoError { .. } => false }
