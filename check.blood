@@ -282,6 +282,27 @@ pub fn check_config(cfg: Config, max_states: u64 = CHECK_STATES) -> CheckReport 
     out
 }
 
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind == std.sys.FileKind.Dir } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn missing(title: str, base: str) -> Finding { Finding { level: .Error, title: title.clone(), hint: "相対パスは、${base}から数えます" } }
+
+/// 設定に書かれた場所のうち、ないもの。
+pub fn path_findings(cfg: Config) -> Vec<Finding> needs { std.sys.Fs } {
+    let out: Vec<Finding> = []
+    for p in cfg.procs {
+        if !is_dir(p.cwd) { out.push(missing("${p.name} の cwd がない: ${p.cwd}", "設定ファイルのあるフォルダ")); continue }
+        if p.watch is .Some(w) { for d in w.paths { if !is_dir(d) { out.push(missing("${p.name} の watch のフォルダがない: $d", "その cwd")) } } }
+    }
+    if cfg.test_dir is .Some(d) && !is_dir(d) { out.push(missing("[test] のフォルダがない: $d", "設定ファイルのあるフォルダ")) }
+    for f in cfg.plugins {
+        let found = try { std.sys.Fs.exists(f)? } catch { std.sys.IoError { .. } => false }
+        if !found { out.push(missing("プラグインのファイルがない: $f", "設定ファイルのあるフォルダ")) }
+    }
+    out
+}
+
 /// 見つかったことを文章にする。
 pub fn CheckReport.text(r: CheckReport, source: str) -> str {
     let out = ""

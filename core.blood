@@ -4,7 +4,7 @@
 /// 本番の `supervisor`、`devdeck plan` の予行演習、`devdeck check` の検査が、同じ関数を使う。
 namespace devdeck
 
-/// 停止を頼んでから強制終了するまでの猶予。
+/// 停止を頼んでから強制終了するまでの猶予の既定値。
 pub const STOP_GRACE_NS: u64 = 5_000_000_000
 
 /// 強制終了の後、プロセスグループが消えるのを待つ上限。
@@ -107,6 +107,8 @@ pub struct Ctl {
     pub retry_at: u64 = 0,
     pub kill_at: u64 = 0,
     pub give_up_at: u64 = 0,
+    /// 停止を頼んでから、強制終了するまで待つ時間。
+    pub grace_ns: u64 = STOP_GRACE_NS,
 }
 
 @derive(Eq, Hash, Show)
@@ -210,6 +212,7 @@ pub fn Core.spawned(mut c: Core, specs: Vec<ProcSpec>, i: u64, pid: u32, now: u6
     c.slots[i] = Ctl {
         phase: old.phase, pid, live: true, gen: old.gen + 1, fails: old.fails, ready,
         started_at: now, ready_deadline: now + specs[i].ready_timeout_ns, next_probe: now,
+        grace_ns: specs[i].stop_timeout_ns,
     }
     say(mut out, i, "起動: ${specs[i].command}")
     c.show(i, if ready { .Running { pid } } else { .Starting { pid } }, mut out)
@@ -224,7 +227,7 @@ priv fn Core.begin_stop(mut c: Core, i: u64, now: u64, mut out: Vec<Do>) {
     c.slots[i].stop_wanted = false
     if !c.slots[i].live || c.slots[i].stopping { return }
     c.slots[i].stopping = true
-    c.slots[i].kill_at = now + STOP_GRACE_NS
+    c.slots[i].kill_at = now + c.slots[i].grace_ns
     out.push(.Term(i))
     c.show(i, .Stopping { pid: c.slots[i].pid }, mut out)
 }
@@ -273,7 +276,7 @@ pub fn Core.parent_ended(mut c: Core, i: u64, orphans: bool, now: u64, mut out: 
     // 親だけ先に終わった。残りがポートをつかんだままにならないよう片付ける。
     say(mut out, i, "残っている子プロセスを終了します")
     out.push(.Term(i))
-    c.slots[i].kill_at = now + STOP_GRACE_NS
+    c.slots[i].kill_at = now + c.slots[i].grace_ns
 }
 
 /// 停止の猶予が切れていれば、強制終了に進む。

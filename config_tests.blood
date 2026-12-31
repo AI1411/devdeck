@@ -66,6 +66,23 @@ test "reads each way to be ready" {
     }
 }
 
+test "points at the line with a syntax error" {
+    assert config_message("[[process]]\nname = api\n") == "2行8列: 値がありません。文字列は \"…\" で囲んでください\n    name = api\n           ^"
+    assert config_message("[[process]\n").contains("]] で閉じて")
+    // 全角の文字は2桁と数える。
+    assert config_message("[[process]]\nname = '日本' x\n").ends_with("\n    name = '日本' x\n                  ^")
+    assert config_message("[[process]]\nname = \"a\n").contains("閉じていません")
+}
+
+test "reads how to stop" {
+    let p = procs_of(named("a", "stop_signal = \"INT\"\nstop_timeout = 30"), "/w")?[0].clone()
+    assert p.stop_signal == StopSignal.Int && p.stop_timeout_ns == 30_000_000_000
+    assert procs_of(named("a", "stop_signal = \"SIGQUIT\""), "/w")?[0].stop_signal == StopSignal.Quit
+    assert procs_of(named("a", ""), "/w")?[0].stop_timeout_ns == 5_000_000_000
+    assert config_message(named("a", "stop_signal = \"KILL\"")).contains("\"TERM\"")
+    for n in ["0", "301", "\"5\""] { assert config_message(named("a", "stop_timeout = $n")).contains("1〜300") }
+}
+
 test "reads restart, watch and log" {
     let cfg = parse_config(cat([named("a", "cwd = \"api\"\nrestart = \"on-failure\"\nwatch = { paths = [\"cmd\"], ignore = [\"*.tmp\"] }"), "[log]\nlog_dir = \"logs\"\n"]), "/w")?
     assert cfg.procs[0].restart == RestartMode.OnFailure
