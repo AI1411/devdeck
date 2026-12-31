@@ -1,0 +1,232 @@
+/// `devdeck init`: フォルダにあるものから、設定ファイルのひな形を作る。
+namespace devdeck
+
+/// ひな形に書く1つのプロセス。
+priv struct Sketch {
+    name: str,
+    command: str,
+    /// 空なら、設定ファイルのあるフォルダ。
+    cwd: str = "",
+    watch: Vec<str> = [],
+    env_file: str = "",
+    /// 何から作ったか。
+    from: str,
+}
+
+/// 見つけたもの。
+priv struct Survey {
+    procs: Vec<Sketch> = [],
+    /// Go のテストを動かすフォルダ。`go.mod` がなければ `.None`。
+    go_dir: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct NpmScripts { dev: Option<str> = .None, start: Option<str> = .None, serve: Option<str> = .None }
+
+@derive(std.Json)
+priv struct NpmPackage { scripts: Option<NpmScripts> = .None }
+
+priv fn has_file(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind == std.sys.FileKind.File } catch { std.sys.IoError { .. } => false }
+}
+
+/// 読めなければ、ないものとして扱う。
+priv fn text_of(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+}
+
+/// `dir` のすぐ下のフォルダの名前。隠しフォルダと、依存パッケージの置き場は除く。
+priv fn sub_dirs(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let all = std.sys.Fs.list(if dir.is_empty() { "." } else { dir }) catch { std.sys.IoError { .. } => return out }
+    for e in all {
+        if !(e.kind == std.sys.FileKind.Dir) || e.name.starts_with(".") || e.name == "node_modules" || e.name == "vendor" || e.name == "target" { continue }
+        out.push(e.name.clone())
+    }
+    out.sort()
+    out
+}
+
+/// `名前: コマンド` の行を読む。
+priv fn procfile_procs(text: str, from: str) -> Vec<Sketch> {
+    let out: Vec<Sketch> = []
+    for line in std.text.lines(text) {
+        if line.trim().starts_with("#") { continue }
+        let at = line.find(":") ?? continue
+        let name = line[0..at].trim()
+        let command = line[at + 1..line.len()].trim()
+        if name.is_empty() || name.contains(" ") || command.is_empty() { continue }
+        out.push(Sketch { name: name.clone(), command: command.clone(), from: from.clone() })
+    }
+    out
+}
+
+/// 開発用に動かす npm の scripts の名前。
+priv fn npm_script(text: str) -> Option<str> {
+    let pkg = std.json.decode<NpmPackage>(text) catch { std.json.Bad { .. } => return .None }
+    let s = pkg.scripts ?? return .None
+    if s.dev is .Some(_) { return .Some("dev") }
+    if s.start is .Some(_) { return .Some("start") }
+    if s.serve is .Some(_) { return .Some("serve") }
+    .None
+}
+
+/// ロックファイルから、使っているパッケージ管理のコマンドを選ぶ。
+priv fn npm_runner(dir: str, root: str) -> str needs { std.sys.Fs } {
+    for at in [dir.clone(), root.clone()] {
+        if has_file(std.path.join(at, "pnpm-lock.yaml")) { return "pnpm" }
+        if has_file(std.path.join(at, "yarn.lock")) { return "yarn" }
+        if has_file(std.path.join(at, "bun.lock")) || has_file(std.path.join(at, "bun.lockb")) { return "bun" }
+        if has_file(std.path.join(at, "package-lock.json")) { return "npm" }
+    }
+    "npm"
+}
+
+priv fn name_in(sub: str, plain: str) -> str { if sub.is_empty() { plain.clone() } else { sub.clone() } }
+
+priv fn path_in(sub: str, file: str) -> str { if sub.is_empty() { file.clone() } else { "$sub/$file" } }
+
+/// `dir` にあるものを足す。`sub` は、設定ファイルのあるフォルダから見た場所。
+priv fn survey_dir(root: str, sub: str, mut out: Survey) needs { std.sys.Fs } {
+    let dir = if sub.is_empty() { root.clone() } else { std.path.join(root, sub) }
+    let env_file = if has_file(std.path.join(dir, ".env")) { path_in(sub, ".env") } else { "" }
+    let first = out.procs.len()
+    if npm_script(text_of(std.path.join(dir, "package.json")) ?? "") is .Some(script) {
+        out.procs.push(Sketch { name: name_in(sub, "web"), command: "${npm_runner(dir, root)} run $script", from: path_in(sub, "package.json") })
+    }
+    if has_file(std.path.join(dir, "go.mod")) {
+        if out.go_dir is .None { out.go_dir = .Some(if sub.is_empty() { "." } else { sub.clone() }) }
+        let watched: Vec<str> = []
+        for d in ["cmd", "internal", "pkg"] { if is_dir(std.path.join(dir, d)) { watched.push(d.clone()) } }
+        if has_file(std.path.join(dir, "main.go")) {
+            out.procs.push(Sketch { name: name_in(sub, "api"), command: "go run .", watch: watched.clone(), from: path_in(sub, "main.go") })
+        }
+        for c in sub_dirs(std.path.join(dir, "cmd")) {
+            if has_file(std.path.join(dir, "cmd/$c/main.go")) { out.procs.push(Sketch { name: c.clone(), command: "go run ./cmd/$c", watch: watched.clone(), from: path_in(sub, "cmd/$c/main.go") }) }
+        }
+    }
+    if has_file(std.path.join(dir, "Cargo.toml")) && has_file(std.path.join(dir, "src/main.rs")) {
+        out.procs.push(Sketch { name: name_in(sub, "app"), command: "cargo run", watch: ["src"], from: path_in(sub, "Cargo.toml") })
+    }
+    if has_file(std.path.join(dir, "manage.py")) { out.procs.push(Sketch { name: name_in(sub, "django"), command: "python3 manage.py runserver", from: path_in(sub, "manage.py") }) }
+    if has_file(std.path.join(dir, "bin/rails")) { out.procs.push(Sketch { name: name_in(sub, "rails"), command: "bin/rails server", from: path_in(sub, "bin/rails") }) }
+    for i in first..out.procs.len() {
+        out.procs[i].cwd = sub.clone()
+        out.procs[i].env_file = env_file.clone()
+    }
+}
+
+priv fn survey(root: str) -> Survey needs { std.sys.Fs } {
+    let out = Survey {}
+    for f in ["compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"] {
+        if has_file(std.path.join(root, f)) { out.procs.push(Sketch { name: "compose", command: "docker compose up", from: f.clone() }); break }
+    }
+    // Procfile があれば、アプリの起動方法はそこに書かれているものだけを使う。
+    for f in ["Procfile.dev", "Procfile"] {
+        let listed = procfile_procs(text_of(std.path.join(root, f)) ?? "", f)
+        if listed.is_empty() { continue }
+        for p in listed {
+            let q = p.clone()
+            if has_file(std.path.join(root, ".env")) { q.env_file = ".env" }
+            out.procs.push(move q)
+        }
+        if has_file(std.path.join(root, "go.mod")) { out.go_dir = .Some(".") }
+        return out
+    }
+    survey_dir(root, "", mut out)
+    for d in sub_dirs(root) { survey_dir(root, d, mut out) }
+    out
+}
+
+/// 同じ名前には番号を付ける。
+priv fn number_names(mut procs: Vec<Sketch>) {
+    let used: Vec<str> = []
+    for i in 0..procs.len() {
+        let base = procs[i].name.clone()
+        let n: u64 = 2
+        while used.contains(procs[i].name) { procs[i].name = "$base-$n"; n += 1 }
+        used.push(procs[i].name.clone())
+    }
+}
+
+priv fn toml_list(items: Vec<str>) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(", ") }
+        out.push(toml.format_toml_string(items[i]))
+    }
+    out.push("]")
+    out
+}
+
+priv const INIT_HEAD: str = """
+# devdeck の設定。すべての項目: https://github.com/AI1411/devdeck#readme
+# 書き換えたら、devdeck check で誤りを、devdeck plan で起動の順番を確かめられます。
+
+"""
+
+priv const INIT_SAMPLE: str = """
+[[process]]
+name = "hello"
+command = "while :; do date; sleep 1; done"     # 普段使うコマンドに書き換える
+
+"""
+
+priv const INIT_TAIL: str = """
+# よく使う項目（使うものを、それぞれの [[process]] に書く）
+# cwd = "backend"                       # コマンドを動かすフォルダ
+# env = { PORT = "3000" }
+# depends_on = ["db"]                   # db の準備ができてから起動する
+# ready = { port = 5432 }               # 準備完了とみなす条件
+# restart = "on-failure"                # 異常終了したら起動し直す
+# autostart = false                     # 自動では起動しない
+"""
+
+priv fn draft(s: Survey) -> str {
+    let out = "${INIT_HEAD.trim()}\n\n"
+    if s.procs.is_empty() { out.push("${INIT_SAMPLE.trim()}\n\n") }
+    for p in s.procs {
+        out.push("[[process]]                             # ${p.from} から\nname = ${toml.format_toml_string(p.name)}\ncommand = ${toml.format_toml_string(p.command)}\n")
+        if !p.cwd.is_empty() { out.push("cwd = ${toml.format_toml_string(p.cwd)}\n") }
+        if !p.env_file.is_empty() { out.push("env_file = ${toml.format_toml_string(p.env_file)}\n") }
+        if !p.watch.is_empty() { out.push("watch = { paths = ${toml_list(p.watch)} }\n") }
+        out.push("\n")
+    }
+    if s.go_dir is .Some(d) { out.push("[test]                                  # 保存のたびに Go のテストを動かす\ndir = ${toml.format_toml_string(d)}\n\n") }
+    out.push("${INIT_TAIL.trim()}\n")
+    out
+}
+
+/// `root` のためのひな形と、入れたプロセスの説明。
+pub fn init_text(root: str) -> (str, Vec<str>) needs { std.sys.Fs } {
+    let s = survey(root)
+    number_names(mut s.procs)
+    let lines: Vec<str> = []
+    for p in s.procs { lines.push("${p.name}: ${p.command}（${p.from}）") }
+    (draft(s), lines)
+}
+
+/// ひな形を `file` に書く。すでにあれば、変えずに失敗する。
+pub fn init_file(file: str) -> str needs { std.sys.Fs } fails { ConfigError } {
+    let root = std.path.parent(file) catch { std.NotFound { .. } => "." }
+    if root.is_empty() { root = "." }
+    let (text, lines) = init_text(root)
+    let _ = parse_config(text, root)?
+    let made = try {
+        let fd = std.sys.Fs.open(file, .CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .Exists { fail bad("すでにあるので、変えませんでした") }
+            fail bad("作れません: ${io_text(kind)}")
+        }
+    }
+    let _ = made
+    let out = "$file を作りました。\n"
+    for l in lines { out.push("  $l\n") }
+    if lines.is_empty() { out.push("  起動方法が分かるファイルはなかったので、例を入れました。command を書き換えてください\n") }
+    out.push("\n内容を確かめてから、devdeck で起動してください。\n")
+    out
+}

@@ -1,0 +1,57 @@
+namespace devdeck
+
+/// ひな形を読み込み、「名前|コマンド|cwd」の並びにする。
+priv fn drafted(dir: str) -> str needs { std.sys.Fs } {
+    let (text, _) = init_text(dir)
+    let cfg = parse_config(text, dir) catch { ConfigError { msg } => return "読めない: $msg\n$text" }
+    let out = ""
+    for p in cfg.procs { out.push("${p.name}|${p.command}|${std.path.relative(dir, p.cwd)}\n") }
+    if cfg.test_dir is .Some(d) { out.push("test|${std.path.relative(dir, d)}\n") }
+    out
+}
+
+test "init drafts from what is in the folder" {
+    provide { std.sys.Host } {
+        in_temp("init") { dir =>
+            assert drafted(dir).starts_with("hello|")
+            put_file("$dir/compose.yaml", "services: {}\n")?
+            put_file("$dir/backend/go.mod", "module x\n")?
+            put_file("$dir/backend/cmd/api/main.go", "package main\n")?
+            put_file("$dir/backend/cmd/tool/readme.md", "")?
+            put_file("$dir/backend/internal/a.go", "package a\n")?
+            put_file("$dir/backend/.env", "A=1\n")?
+            put_file("$dir/web/package.json", "{\"name\":\"w\",\"scripts\":{\"build\":\"x\",\"dev\":\"vite\"},\"private\":true}")?
+            put_file("$dir/web/pnpm-lock.yaml", "")?
+            put_file("$dir/node_modules/x/package.json", "{\"scripts\":{\"dev\":\"no\"}}")?
+            assert drafted(dir) == "compose|docker compose up|.\napi|go run ./cmd/api|backend\nweb|pnpm run dev|web\ntest|backend\n"
+            let (text, lines) = init_text(dir)
+            assert text.contains("env_file = \"backend/.env\"") && text.contains("watch = { paths = [\"cmd\", \"internal\"] }")
+            assert lines.len() == 3
+        }?
+    }
+}
+
+test "init uses the Procfile and keeps odd commands readable" {
+    provide { std.sys.Host } {
+        in_temp("procfile") { dir =>
+            put_file("$dir/Procfile", "# x\nweb: echo \"a\\b\" 'c' # d\nworker:   sleep 1\nbad line\nweb: again\n")?
+            put_file("$dir/package.json", "{\"scripts\":{\"dev\":\"vite\"}}")?
+            assert drafted(dir) == "web|echo \"a\\b\" 'c' # d|.\nworker|sleep 1|.\nweb-2|again|.\n"
+        }?
+    }
+}
+
+test "init never replaces a file" {
+    provide { std.sys.Host } {
+        in_temp("keep") { dir =>
+            let file = "$dir/devdeck.toml"
+            let told = init_file(file) catch { ConfigError { msg } => msg }
+            assert told.contains("作りました")
+            put_file(file, "mine")?
+            let again = init_file(file) catch { ConfigError { msg } => msg }
+            assert again.contains("すでにある")
+            assert std.sys.Fs.read_text(file)? == "mine"
+        }?
+    }
+    assert parse_args(["init"]) is .Init { .. }
+}
