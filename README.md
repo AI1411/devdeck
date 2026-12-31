@@ -4,6 +4,10 @@
 
 `devdeck.toml` に普段使うコマンドを書いておくと、まとめて起動し、状態とログを切り替えて見られます。閉じると、起動したプロセスも止まります。
 
+[![ログ、テスト、Webhook、DB、障害レポートを順に見せる、devdeck の画面](docs/media/demo.gif)](docs/media/demo.mp4)
+
+[動作確認の動画を見る（2分40秒、字幕付き、音声なし）](docs/media/demo.mp4)
+
 ```text
  devdeck                                          devdeck.toml  3/5 稼働中
  ≡ すべてのログ         0 │ すべてのログ  届いた順
