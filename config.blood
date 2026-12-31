@@ -25,6 +25,10 @@ pub enum Ready {
 @derive(Copy, Eq, Show)
 pub enum RestartMode { Never, OnFailure, Always }
 
+/// 停止を頼むときに送るシグナル。
+@derive(Copy, Eq, Show)
+pub enum StopSignal { Term, Int, Quit, Hup }
+
 pub struct WatchSpec {
     /// 監視するフォルダ。プロセスの `cwd` を基準に解決済み。
     pub paths: Vec<str>,
@@ -39,6 +43,11 @@ pub struct ProcSpec {
     pub cwd: str,
     pub autostart: bool = true,
     pub env: Vec<EnvVar> = [],
+    /// `.env` のファイル。設定ファイルの場所を基準に解決済み。中身は `load_env_files` が `env` に足す。
+    pub env_files: Vec<str> = [],
+    pub stop_signal: StopSignal = .Term,
+    /// 停止を頼んでから、強制終了するまで待つ時間。
+    pub stop_timeout_ns: u64 = STOP_GRACE_NS,
     pub ready: Ready = .Started,
     pub ready_timeout_ns: u64 = READY_TIMEOUT_NS,
     /// 先に準備完了になるべきプロセスの番号。
@@ -121,6 +130,14 @@ priv fn want_port(v: toml.Value, at: str) -> u16 fails { ConfigError } {
     }
 }
 
+/// 1 から `max` までの秒数を、ナノ秒にする。
+priv fn want_secs(v: toml.Value, at: str, max: i64) -> u64 fails { ConfigError } {
+    match v {
+        .Int(n) => if n >= 1 && n <= max { n.to_u64() * 1_000_000_000 } else { fail bad("$at は 1〜$max（秒）で書いてください") },
+        _ => fail bad("$at は 1〜$max（秒）で書いてください"),
+    }
+}
+
 /// `http://host:port/path` を分ける。
 pub fn split_http_url(url: str, at: str) -> (str, u16, str) fails { ConfigError } {
     if !url.starts_with("http://") { fail bad("$at は http:// で始めてください") }
@@ -158,13 +175,7 @@ priv fn parse_ready(v: toml.Value, at: str, mut spec: ProcSpec) fails { ConfigEr
             for e in entries {
                 let here = "$at.${e.key}"
                 if e.key == "timeout" {
-                    match e.value {
-                        .Int(n) => {
-                            if n < 1 || n > 3600 { fail bad("$here は 1〜3600（秒）で書いてください") }
-                            spec.ready_timeout_ns = n.to_u64() * 1_000_000_000
-                        }
-                        _ => fail bad("$here は 1〜3600（秒）で書いてください"),
-                    }
+                    spec.ready_timeout_ns = want_secs(e.value, here, 3600)?
                     continue
                 }
                 kinds += 1
@@ -239,6 +250,24 @@ priv fn parse_process(v: toml.Value, nth: u64, base_dir: str) -> Draft fails { C
                     "autostart" => { spec.autostart = want_bool(e.value, here)? }
                     "env" => { spec.env = parse_env(e.value, here)? }
                     "ready" => parse_ready(e.value, here, mut spec)?,
+                    "env_file" => {
+                        // 1つなら、文字列でも書ける。
+                        let files: Vec<str> = if e.value is .Str(one) { [one.clone()] } else { want_strs(e.value, here)? }
+                        for f in files {
+                            if f.is_empty() { fail bad("$here が空です") }
+                            spec.env_files.push(std.path.join(base_dir, f))
+                        }
+                    }
+                    "stop_signal" => {
+                        spec.stop_signal = match want_str(e.value, here)? {
+                            "TERM" | "SIGTERM" => StopSignal.Term,
+                            "INT" | "SIGINT" => StopSignal.Int,
+                            "QUIT" | "SIGQUIT" => StopSignal.Quit,
+                            "HUP" | "SIGHUP" => StopSignal.Hup,
+                            _ => fail bad("$here は \"TERM\", \"INT\", \"QUIT\", \"HUP\" のどれかで書いてください"),
+                        }
+                    }
+                    "stop_timeout" => { spec.stop_timeout_ns = want_secs(e.value, here, 300)? }
                     "depends_on" => { depends_on = want_strs(e.value, here)? }
                     "restart" => {
                         spec.restart = match want_str(e.value, here)? {
@@ -253,7 +282,7 @@ priv fn parse_process(v: toml.Value, nth: u64, base_dir: str) -> Draft fails { C
                         spec.url = want_str(e.value, here)?
                         if !is_web_url(spec.url) { fail bad("$here は http:// か https:// で始まる URL を書いてください。空白は使えません") }
                     }
-                    _ => fail bad("$here は知らない項目です（使えるのは name, command, cwd, autostart, env, ready, depends_on, restart, watch, url）"),
+                    _ => fail bad("$here は知らない項目です（使えるのは name, command, cwd, autostart, env, env_file, ready, depends_on, restart, watch, url, stop_signal, stop_timeout）"),
                 }
             }
         }
@@ -427,7 +456,7 @@ priv fn parse_plugin(v: toml.Value, at: str, base_dir: str) -> str fails { Confi
 /// `text` を検証して読み込む。プロセスは書かれた順。
 pub fn parse_config(text: str, base_dir: str) -> Config fails { ConfigError } {
     let doc = toml.parse(text) catch {
-        toml.Error { line, col, msg, .. } => fail bad("${line}行${col}列: $msg"),
+        e => fail bad(toml_message(text, e)),
     }
     let drafts: Vec<Draft> = []
     let cfg = Config { procs: [], base_dir: base_dir.clone() }

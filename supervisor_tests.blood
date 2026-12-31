@@ -144,6 +144,22 @@ test "kills a process that ignores the stop request after the grace period" {
     }
 }
 
+test "uses the chosen stop signal and waits as long as asked" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, pty.PtySys, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys } {
+        let seen = Seen {}
+        let asks = ProcSpec { stop_signal: .Int, ..proc("trap '' TERM; trap 'echo int-$((1+1)); exit 0' INT; echo re$((1))ady; while :; do sleep 0.05; done") }
+        with_deck([asks].to_vec(), mut seen) { _, out, _, mut seen => assert pump(out, mut seen, "re1ady") }?
+        assert seen.log.contains("int-2")
+        assert !seen.log.contains("強制終了")
+        let short = Seen {}
+        let deaf = ProcSpec { stop_timeout_ns: 300_000_000, ..proc("trap '' TERM; echo re$((1))ady; while :; do sleep 0.05; done") }
+        let from: u64 = 0
+        with_deck([deaf].to_vec(), mut short) { _, out, _, mut seen => assert pump(out, mut seen, "re1ady"); from = std.sys.Clock.now() }?
+        assert short.log.contains("強制終了")
+        assert std.sys.Clock.now() - from < 3_000_000_000
+    }
+}
+
 test "leaves no background children behind" {
     provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, pty.PtySys, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys } {
         let seen = Seen {}

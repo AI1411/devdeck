@@ -1,0 +1,55 @@
+namespace devdeck
+
+priv fn env_lines(text: str) -> Vec<str> fails { ConfigError } {
+    let out: Vec<str> = []
+    for e in parse_dotenv(text)? { out.push("${e.key}=${e.value}") }
+    out
+}
+
+priv fn env_message(text: str) -> str { try { let _ = parse_dotenv(text)?; "" } catch { ConfigError { msg } => msg } }
+
+test "reads the usual ways to write a value" {
+    let got = env_lines("""
+# comment
+A=1
+  B = two words  # comment
+export C=x#y
+D=
+E='$$HOME \\n # keep'
+F="a\\n\\"b\\" c" # comment
+G=postgres://u:p@localhost/db?x=1
+""")?
+    assert got == ["A=1", "B=two words", "C=x#y", "D=", "E=$$HOME \\n # keep", "F=a\n\"b\" c", "G=postgres://u:p@localhost/db?x=1"].to_vec()
+    assert env_lines("A=1\r\nB=\"2\"\r\n")? == ["A=1", "B=2"].to_vec()
+    assert env_lines("\u{feff}A=1")? == ["A=1"].to_vec()
+}
+
+test "a quoted value can span lines" {
+    assert env_lines("KEY=\"one\ntwo\"\nB=1\n")? == ["KEY=one\ntwo", "B=1"].to_vec()
+    assert env_message("KEY=\"one\ntwo\"\n\nbroken\n").contains("4行目")
+}
+
+test "says where a line is wrong without showing the value" {
+    assert env_message("A=1\nsecret-value\n") == "2行目に = がありません"
+    assert env_message("1A=secret").contains("1行目の名前")
+    assert env_message("A=\"secret").contains("閉じていません")
+    assert env_message("A='secret'x").contains("余分な文字")
+}
+
+test "later files and env win" {
+    provide { std.sys.Host } {
+        in_temp("dotenv") { dir =>
+            put_file("$dir/.env", "A=1\nB=1\nC=1\n")?
+            put_file("$dir/.env.local", "B=2\nC=2\n")?
+            let text = named("a", "env_file = [\".env\", \".env.local\"]\nenv = { C = \"3\" }\ncwd = \"sub\"")
+            let cfg = parse_config(text, dir) catch { ConfigError { .. } => { assert false; return } }
+            load_env_files(mut cfg) catch { ConfigError { .. } => { assert false; return } }
+            let got = ""
+            for e in cfg.procs[0].env { got.push("${e.key}${e.value} ") }
+            assert got == "A1 B2 C3 "
+            std.sys.Fs.remove("$dir/.env.local")?
+            let why = try { load_env_files(mut cfg)?; "" } catch { ConfigError { msg } => msg }
+            assert why.contains("a の env_file") && why.contains(".env.local") && why.contains("見つかりません")
+        }?
+    }
+}

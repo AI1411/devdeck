@@ -12,7 +12,6 @@ priv const READY_POLL_NS: u64 = 100_000_000
 /// 1回の巡回で1プロセスから読む回数の上限。出力の多いプロセスに独占させない。
 priv const READS_PER_TURN: u64 = 16
 
-priv const SIGTERM: i32 = 15
 priv const SIGKILL: i32 = 9
 
 /// 画面側へのメッセージ。
@@ -60,6 +59,16 @@ priv struct Slot {
     /// 出力を行に分ける。ファイルに書くか、文字列を待つときだけ使う。
     lines: LogBuf,
     file: Option<LogFile> = .None,
+}
+
+/// 停止に使うシグナルと、その番号。
+priv fn stop_with(s: StopSignal) -> (pty.Signal, i32) {
+    match s {
+        .Hup => (pty.Signal.Hangup, 1),
+        .Int => (pty.Signal.Interrupt, 2),
+        .Quit => (pty.Signal.Quit, 3),
+        .Term => (pty.Signal.Terminate, 15),
+    }
 }
 
 priv fn group_alive(pid: i32) -> bool needs { std.sys.ProcSys } {
@@ -156,8 +165,8 @@ priv fn perform(
 ) needs { pty.PtySys, std.sys.Fs, std.sys.ProcSys, terminal.TermWakeSys } {
     for d in todo {
         match d {
-            .Term(i) => signal_slot(mut sv.slots[i], false),
-            .Kill(i) => signal_slot(mut sv.slots[i], true),
+            .Term(i) => signal_slot(mut sv.slots[i], stop_with(sv.specs[i].stop_signal)),
+            .Kill(i) => signal_slot(mut sv.slots[i], (pty.Signal.Kill, SIGKILL)),
             .Probe(i) => {
                 let s = sv.specs[i]
                 let _ = probes.send(Probe { proc: i, gen: sv.core.slots[i].gen, ready: s.ready.clone(), cwd: s.cwd.clone(), env: s.env.clone() })
@@ -234,21 +243,20 @@ priv fn spawn_slot(
     sv.core.spawned(sv.specs, i, sv.slots[i].pid.to_u32(), now, mut todo)
 }
 
-priv fn signal_slot(mut s: Slot, kill: bool) needs { pty.PtySys, std.sys.ProcSys } {
+priv fn signal_slot(mut s: Slot, sig: (pty.Signal, i32)) needs { pty.PtySys, std.sys.ProcSys } {
     if s.status is .None && s.pty is .Some(_) {
-        let how = if kill { pty.Signal.Kill } else { pty.Signal.Terminate }
         let held = move s.pty
         if move held is .Some(p) {
             // 送る直前に終わっていた場合は、次の巡回で終了を見つける。
-            let _ = try { p.signal(how)?; true } catch { std.sys.IoError { .. } => false }
+            let _ = try { p.signal(sig.0)?; true } catch { std.sys.IoError { .. } => false }
             s.pty = .Some(move p)
         } else {
             s.pty = .None
         }
         // 親が今終わったばかりだと、上の送信は子孫に届かない。
-        if kill { signal_group(s.pid, SIGKILL) }
+        if sig.1 == SIGKILL { signal_group(s.pid, SIGKILL) }
     } else {
-        signal_group(s.pid, if kill { SIGKILL } else { SIGTERM })
+        signal_group(s.pid, sig.1)
     }
 }
 

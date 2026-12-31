@@ -1,0 +1,116 @@
+/// `.env` の読み取り。
+///
+/// `KEY=値`、`export KEY=値`、引用符、`#` のコメントだけを扱う。`$` は展開せず、そのままの文字とする。
+namespace devdeck
+
+priv fn is_env_key(key: str) -> bool {
+    let first = true
+    for c in std.bytes.of_str(key) {
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+        if !letter && (first || !((c >= '0' && c <= '9') || c == '.' || c == '-')) { return false }
+        first = false
+    }
+    !first
+}
+
+/// 引用符の中を読む。`at` は開く引用符の次。閉じる引用符の次の位置も返す。閉じていなければ `.None`。
+priv fn quoted(text: str, at: u64, mark: u8) -> Option<(str, u64)> {
+    let b = std.bytes.of_str(text)
+    let out = ""
+    let from = at
+    let i = at
+    while i < b.len() {
+        if b[i] == mark { out.push(text[from..i]); return .Some((out, i + 1)) }
+        // 一重引用符の中では、\ もそのままの文字。
+        if mark == '"' && b[i] == '\\' && i + 1 < b.len() {
+            let with = match b[i + 1] { 'n' => "\n", 'r' => "\r", 't' => "\t", '"' => "\"", '\\' => "\\", '$' => "$$", _ => "" }
+            if !with.is_empty() {
+                out.push(text[from..i])
+                out.push(with)
+                i += 2
+                from = i
+                continue
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// 引用符のない値。空白の後の `#` からはコメント。
+priv fn bare(rest: str) -> str {
+    let b = std.bytes.of_str(rest)
+    for i in 0..b.len() {
+        if b[i] == '#' && (i == 0 || b[i - 1] == ' ' || b[i - 1] == '\t') { return rest[0..i].trim().clone() }
+    }
+    rest.trim().clone()
+}
+
+priv fn eol_from(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && b[i] != '\n' { i += 1 }
+    i
+}
+
+/// 書かれた順に読む。値は秘密かもしれないので、誤りの説明には入れない。
+pub fn parse_dotenv(text: str) -> Vec<EnvVar> fails { ConfigError } {
+    let out: Vec<EnvVar> = []
+    let b = std.bytes.of_str(text)
+    let at: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    let nth: u64 = 0
+    while at < b.len() {
+        nth += 1
+        let end = eol_from(b, at)
+        let line = text[at..end]
+        let here = at
+        at = end + 1
+        if line.trim().is_empty() || line.trim().starts_with("#") { continue }
+        let eq = line.find("=") ?? fail bad("${nth}行目に = がありません")
+        let key = line[0..eq].trim().clone()
+        if key.starts_with("export ") || key.starts_with("export\t") { key = key[7..key.len()].trim().clone() }
+        if !is_env_key(key) { fail bad("${nth}行目の名前が使えません。英字か _ で始め、英数字と _ . - だけで書いてください") }
+        let from = here + eq + 1
+        while from < end && (b[from] == ' ' || b[from] == '\t') { from += 1 }
+        if from < end && (b[from] == '"' || b[from] == '\'') {
+            // 引用符の中では改行できる。
+            let (value, after) = quoted(text, from + 1, b[from]) ?? fail bad("${nth}行目の引用符が閉じていません")
+            let stop = eol_from(b, after)
+            let tail = text[after..stop].trim()
+            if !tail.is_empty() && !tail.starts_with("#") { fail bad("${nth}行目の、閉じる引用符の後に余分な文字があります") }
+            for i in here..after { if b[i] == '\n' { nth += 1 } }
+            at = stop + 1
+            out.push(EnvVar { key, value })
+        } else {
+            out.push(EnvVar { key, value: bare(text[from..end]) })
+        }
+    }
+    out
+}
+
+/// 同じ名前は後のものを使い、最初に出た位置に残す。
+pub fn merge_env(mut into: Vec<EnvVar>, more: Vec<EnvVar>) {
+    for e in more {
+        let known = false
+        for i in 0..into.len() { if into[i].key == e.key { into[i].value = e.value.clone(); known = true } }
+        if !known { into.push(e.clone()) }
+    }
+}
+
+/// `env_file` を読み、`env` と合わせる。`env` に書いた値を優先する。
+pub fn load_env_files(mut cfg: Config) needs { std.sys.Fs } fails { ConfigError } {
+    for i in 0..cfg.procs.len() {
+        if cfg.procs[i].env_files.is_empty() { continue }
+        let all: Vec<EnvVar> = []
+        for path in cfg.procs[i].env_files {
+            let at = "${cfg.procs[i].name} の env_file $path"
+            let text = std.sys.Fs.read_text(path) catch {
+                std.sys.IoError { kind, .. } => fail bad("$at: ${io_text(kind)}"),
+                std.Malformed { .. } => fail bad("$at: UTF-8 で保存してください"),
+            }
+            let read = parse_dotenv(text) catch { ConfigError { msg } => fail bad("$at: $msg") }
+            merge_env(mut all, read)
+        }
+        merge_env(mut all, cfg.procs[i].env)
+        cfg.procs[i].env = all
+    }
+}
