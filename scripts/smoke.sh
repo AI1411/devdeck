@@ -192,11 +192,12 @@ ask devdeck_status '{}' | grep -q "動いていません" || fail "止まって�
 
 # ひな形の作成、文字の入力、設定の読み直し。
 mkdir "$dir/new"
-echo 'echo: stty -echo; echo ask-ready; read a; stty echo; echo "got-$a"; read b; echo "then-$b"; sleep 7101.5' >"$dir/new/Procfile"
+echo 'echo: stty -echo; echo ask-$((40+2)); read a; stty echo; echo "got-$a"; read b; echo "then-$b"; sleep 7101.5' >"$dir/new/Procfile"
 tmux kill-session -t "$session"
 tmux -u new-session -d -s "$session" -x 100 -y 24 \
     "cd '$dir/new' && '$bin' init && '$bin'; echo EXIT=\$?; sleep 30"
-expect "ask-ready"
+# 見出しに出るコマンドの文字と取り違えないよう、計算した結果を待つ。
+expect "ask-42"
 tmux send-keys -t "$session" i
 expect "に入力"
 tmux send-keys -t "$session" -l "hidden"
