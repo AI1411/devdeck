@@ -246,6 +246,25 @@ test "checks a port and an http path" {
     assert http_status("SSH-2.0-OpenSSH_9.6") is .None
 }
 
+test "warns when the port is taken before the start" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, pty.PtySys, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys } {
+        let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(fd) catch { std.sys.IoError { .. } => 0 }
+        let seen = Seen {}
+        let ran = try {
+            with_deck([ProcSpec { ready: .Port(port), ..proc("exec sleep 60") }].to_vec(), mut seen) { _, out, _, mut seen => assert pump(out, mut seen, "[準備完了]") }?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        std.sys.Net.close(move fd)?
+        assert ran
+        assert at(seen.log, "ポート $port は、起動する前から") < at(seen.log, "起動: ")
+        // 空いていれば、何も出さない。
+        let quiet = Seen {}
+        with_deck([ProcSpec { ready: .Port(port), ..proc("echo re$((1))ady; exec sleep 60") }].to_vec(), mut quiet) { _, out, _, mut seen => assert pump(out, mut seen, "re1ady") }?
+        assert !quiet.log.contains("起動する前から")
+    }
+}
+
 test "restarts after a failure and a manual stop cancels it" {
     provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, pty.PtySys, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys } {
         let seen = Seen {}

@@ -171,13 +171,26 @@ priv fn perform(
     }
 }
 
+/// 起動する前にポートを調べるときに待つ時間。この端末の中なので、返事があればすぐ届く。
+priv const TAKEN_TIMEOUT_NS: u64 = 50_000_000
+
+/// 準備完了を確かめるポートが、起動する前から開いているか。
+priv fn taken_port(ready: Ready) -> Option<u16> needs { std.sys.Net } {
+    let (host, port) = match ready {
+        .Port(p) => ("localhost", p),
+        .Http { host, port, .. } => (host.clone(), port),
+        _ => return .None,
+    }
+    if port_open(port, host, TAKEN_TIMEOUT_NS) { .Some(port) } else { .None }
+}
+
 /// 起動を試し、結果を `Core` に知らせる。
 priv fn spawn_slot(
     mut sv: Supervisor,
     i: u64,
     now: u64,
     mut todo: Vec<Do>,
-) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Poll } {
+) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     let spec = sv.specs[i].clone()
     let set: Vec<(str, str)> = []
     for e in spec.env { set.push((e.key.clone(), e.value.clone())) }
@@ -191,6 +204,10 @@ priv fn spawn_slot(
     if !found {
         sv.core.spawn_failed(i, "cwd ${spec.cwd} が見つかりません", mut todo)
         return
+    }
+    // すでに動いているコンテナへつなぐコマンドなどもあるので、知らせるだけにする。
+    if taken_port(spec.ready) is .Some(port) {
+        todo.push(.Say { proc: i, text: "ポート $port は、起動する前から使われています。その相手の返事で「準備完了」になることがあります" })
     }
     let started = try {
         let p = pty.Pty.spawn("/bin/sh", ["-c", spec.command.clone()], options)?
@@ -357,6 +374,10 @@ priv fn tend_slot(
     sv.core.check_grace(i, now, mut todo)
     perform(mut sv, std.mem.take(mut todo), probes, out, waker)
     let gone = sv.slots[i].status is .Some(_) && !group_alive(sv.slots[i].pid)
+    if !gone {
+        sv.core.kill_again(i, now, mut todo)
+        perform(mut sv, std.mem.take(mut todo), probes, out, waker)
+    }
     if (gone && !got.more) || sv.core.given_up(i, now) {
         unwatch(mut sv, i)
         let held = std.mem.take(mut sv.slots[i].pty)
