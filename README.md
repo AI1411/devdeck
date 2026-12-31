@@ -25,11 +25,14 @@ Apple Silicon の macOS 15 以降では、Homebrew で入れられます。
 
 ```sh
 brew install ai1411/tap/devdeck
-devdeck              # ./devdeck.toml を読む
+devdeck init         # フォルダにあるものから devdeck.toml を作る
+devdeck              # ./devdeck.toml を読んで起動する
 devdeck -f 別の.toml
 ```
 
 ソースからビルドする場合は、[Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) を入れて `blood build -o devdeck` を実行します。
+
+`devdeck init` は、Procfile、package.json、go.mod、compose のファイル、Cargo.toml、manage.py、bin/rails を、このフォルダとすぐ下のフォルダから探します。すでにある devdeck.toml は変えません。自分で書くときは、次のようにします。
 
 ```toml
 [[process]]

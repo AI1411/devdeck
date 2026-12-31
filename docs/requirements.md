@@ -11,6 +11,7 @@
 ```text
 devdeck                  ./devdeck.toml を読んで起動する
 devdeck -f <ファイル>     設定ファイルを指定する
+devdeck init             設定ファイルのひな形を作る（R44）
 devdeck check            起動の設定を調べる（R27）
 devdeck plan             起動の流れを、実行せずに表示する（R28）
 devdeck mcp              AI からログとテスト結果を読む（R30）
