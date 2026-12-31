@@ -16,6 +16,7 @@ priv fn absorb(mut seen: Seen, move msg: Msg) {
         .Output { bytes, .. } => seen.log.push(std.text.from_utf8_lossy(bytes.view_of())),
         .Changed { phase, .. } => seen.phases.push(phase),
         .Notice { text, .. } => seen.log.push("[$text]\n"),
+        .Masked { on, .. } => { if on { seen.log.push("<masked>") } }
         .AllStopped => { seen.done = true }
         _ => {}
     }
@@ -157,6 +158,26 @@ test "uses the chosen stop signal and waits as long as asked" {
         with_deck([deaf].to_vec(), mut short) { _, out, _, mut seen => assert pump(out, mut seen, "re1ady"); from = std.sys.Clock.now() }?
         assert short.log.contains("強制終了")
         assert std.sys.Clock.now() - from < 3_000_000_000
+    }
+}
+
+test "sends what is typed and notices a hidden prompt" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, pty.PtySys, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys } {
+        let seen = Seen {}
+        with_deck([proc("echo re$((1))ady; read a; echo got-$$a; stty -echo; echo ask; read b; stty echo; echo len-$${#b}; cat >/dev/null; echo e''of")].to_vec(), mut seen) { cmds, out, kick, mut seen =>
+            assert pump(out, mut seen, "re1ady")
+            let _ = cmds.send(.Type { proc: 0, text: "one two\r" })
+            kick.wake()
+            assert pump(out, mut seen, "got-one two")
+            assert pump(out, mut seen, "<masked>")
+            let _ = cmds.send(.Type { proc: 0, text: "secret\r" })
+            kick.wake()
+            assert pump(out, mut seen, "len-6")
+            let _ = cmds.send(.Type { proc: 0, text: "\x04" })
+            kick.wake()
+            assert pump(out, mut seen, "eof")
+        }?
+        assert !seen.log.contains("secret")
     }
 }
 

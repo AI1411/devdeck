@@ -574,3 +574,53 @@ test "the merged log keeps a bounded number of lines" {
     feed(mut one, 0, "alone\n")
     assert one.all.view.log.end() == 0
 }
+
+test "types into the chosen process and hides what it hides" {
+    let a = sample_app(2)
+    let cmds = std.sync.Channel.new<Cmd>(0)
+    defer std.sync.Channel.release(move cmds)
+    let t = tui.TestApp.new<Msg>(100, 24)
+    // 動いていなければ、理由を出す。
+    let _ = a.on_event(key('i'), b"", cmds)
+    assert a.mode == Mode.Normal && a.flash.contains("動いていない")
+    let _ = a.apply(.Changed { proc: 0, phase: .Running { pid: 10 } })
+    let _ = a.on_event(key('i'), b"", cmds)
+    assert a.mode == Mode.Type
+    // ほかの操作には使われない。
+    let letters: Vec<u32> = ['q', 's', 'X']
+    for c in letters { let _ = a.on_event(key(c), b"", cmds) }
+    assert sent(cmds).is_empty()
+    t.draw { mut v => a.draw(mut v) }
+    assert t.contains("proc0 に入力") && t.contains("qsX")
+    let _ = a.apply(.Masked { proc: 0, on: true })
+    t.draw { mut v => a.draw(mut v) }
+    assert !t.contains("qsX") && t.contains("•••")
+    let _ = a.on_event(key(terminal.KEY_ENTER), b"", cmds)
+    let _ = a.on_event(key('c', terminal.MOD_CTRL), b"", cmds)
+    let _ = a.on_event(key('d', terminal.MOD_CTRL), b"", cmds)
+    let got = sent(cmds)
+    assert got == [Cmd.Type { proc: 0, text: "qsX\r" }, Cmd.Type { proc: 0, text: "\x03" }, Cmd.Type { proc: 0, text: "\x04" }].to_vec()
+    assert a.mode == Mode.Type && !a.quitting
+    let _ = a.apply(.Changed { proc: 0, phase: .Exited { code: 0 } })
+    assert a.mode == Mode.Normal && a.flash.contains("終わった")
+}
+
+test "a changed config is announced and reloaded only when asked twice" {
+    let a = sample_app(1)
+    let _ = a.apply(.Changed { proc: 0, phase: .Running { pid: 10 } })
+    let cmds = std.sync.Channel.new<Cmd>(0)
+    defer std.sync.Channel.release(move cmds)
+    let t = tui.TestApp.new<Msg>(100, 24)
+    t.draw { mut v => a.draw(mut v) }
+    assert !t.contains("読み直す")
+    let _ = a.apply(.Stale)
+    t.draw { mut v => a.draw(mut v) }
+    assert t.contains("設定が変わりました") && t.contains("L 設定を読み直す")
+    let _ = a.on_event(key('L'), b"", cmds)
+    assert a.asks.is_empty() && a.flash.contains("もう一度 L")
+    let _ = a.on_event(key('L'), b"", cmds)
+    assert a.asks.len() == 1 && (a.asks[0] is .Reload)
+    a.reloading = true
+    let _ = a.apply(.Leaving)
+    assert !a.reloading
+}

@@ -190,6 +190,35 @@ expect "EXIT=0"
 ask devdeck_status '{}' | grep -q "動いていません" || fail "止まっているときの MCP の答えがおかしい"
 [ "$(left)" = 0 ] || fail "終了した後に子プロセスが残っている"
 
+# ひな形の作成、文字の入力、設定の読み直し。
+mkdir "$dir/new"
+echo 'echo: stty -echo; echo ask-ready; read a; stty echo; echo "got-$a"; read b; echo "then-$b"; sleep 7101.5' >"$dir/new/Procfile"
+tmux kill-session -t "$session"
+tmux -u new-session -d -s "$session" -x 100 -y 24 \
+    "cd '$dir/new' && '$bin' init && '$bin'; echo EXIT=\$?; sleep 30"
+expect "ask-ready"
+tmux send-keys -t "$session" i
+expect "に入力"
+tmux send-keys -t "$session" -l "hidden"
+expect "••••••"
+tmux send-keys -t "$session" Enter
+expect "got-hidden"
+tmux send-keys -t "$session" -l "日本語"
+tmux send-keys -t "$session" Enter Escape
+expect "then-日本語"
+cp "$dir/new/devdeck.toml" "$dir/new/before.toml"
+echo '[[process' >>"$dir/new/devdeck.toml"
+expect "設定が変わりました"
+tmux send-keys -t "$session" L L
+expect "設定を読み直せません"
+expect "1/1 稼働中"
+{ cat "$dir/new/before.toml"; printf '\n[[process]]\nname = "added"\ncommand = "sleep 7101.5"\n'; } >"$dir/new/devdeck.toml"
+tmux send-keys -t "$session" L L
+expect "2/2 稼働中"
+tmux send-keys -t "$session" q q
+expect "EXIT=0"
+[ "$(left)" = 0 ] || fail "読み直した後に子プロセスが残っている"
+
 # 窓を閉じたとき（HUP）と、外から終わるよう頼まれたとき（TERM）。どちらも子プロセスを止めてから終わる。
 # keep は HUP を無視するので、devdeck が止めなければ残る。
 cat >"$dir/hup.toml" <<'TOML'
@@ -222,4 +251,4 @@ for how in window TERM; do
     esac
     gone "$how で終わった後"
 done
-echo "ok: 起動順、画面の表示、停止、再起動、検索、監視、Go のテスト、Webhook、巻き戻し、レポート、MCP、プラグイン、後始末、窓を閉じたとき"
+echo "ok: 起動順、画面の表示、停止、再起動、検索、監視、Go のテスト、Webhook、巻き戻し、レポート、MCP、プラグイン、後始末、ひな形、文字の入力、設定の読み直し、窓を閉じたとき"

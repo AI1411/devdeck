@@ -3,7 +3,7 @@ namespace devdeck
 
 /// キー入力の行き先。
 @derive(Copy, Eq, Show)
-pub enum Mode { Normal, Search, Palette, Help }
+pub enum Mode { Normal, Search, Type, Palette, Help }
 
 /// 画面の外で行う仕事。
 pub enum Ask {
@@ -21,6 +21,8 @@ pub enum Ask {
     Rewind,
     /// 記録をレポートに書き出す。
     Report,
+    /// 設定ファイルを確かめ、よければ、すべて止めて読み直す。
+    Reload,
     /// この URL をブラウザで開く。
     Browse(str),
     /// 端末のクリップボードに入れる。
@@ -51,6 +53,13 @@ pub struct App {
     pub sent_size: (u16, u16),
     pub defs: Vec<ActDef>,
     pub search: tui.TextInputState,
+    /// プロセスに送る前の入力と、送る相手。
+    pub typing: tui.TextInputState,
+    pub type_to: u64 = 0,
+    /// 起動した後に、設定ファイルが変わったか。
+    pub stale: bool = false,
+    /// 止まったら終わらずに、設定を読み直して起動し直すか。
+    pub reloading: bool = false,
     /// 検索を始める前の検索語。Esc で戻す。
     priv old_query: str = "",
     pub palette: Palette,
@@ -90,7 +99,7 @@ pub fn App.new(source: str, specs: Vec<ProcSpec>) -> App {
     App {
         all: Merged.new(names),
         source: source.clone(), procs: move procs, sent_size: (0, 0), defs: act_defs(),
-        search: tui.TextInputState.single_line(), palette: Palette.new([]), tests: TestsView.new(""), hooks: HooksView.new(.None), db: DbView { env: "" }, tally: TallyView.new([]),
+        search: tui.TextInputState.single_line(), typing: tui.TextInputState.single_line(), palette: Palette.new([]), tests: TestsView.new(""), hooks: HooksView.new(.None), db: DbView { env: "" }, tally: TallyView.new([]),
     }
 }
 
@@ -213,6 +222,11 @@ pub fn App.apply(mut a: App, move msg: Msg) -> tui.Action {
                     a.procs[proc].members = []
                     a.procs[proc].usage = .None
                     a.procs[proc].ports = .None
+                    a.procs[proc].masked = false
+                }
+                if a.mode == Mode.Type && a.type_to == proc && !phase.is_live() {
+                    a.mode = .Normal
+                    a.flash = "${a.procs[proc].name} が終わったので、入力をやめました"
                 }
             }
         }
@@ -231,6 +245,9 @@ pub fn App.apply(mut a: App, move msg: Msg) -> tui.Action {
         }
         .AllStopped => return .Quit,
         .Tip(text) => { a.flash = text }
+        .Masked { proc, on } => { if proc < a.procs.len() { a.procs[proc].masked = on } }
+        .Stale => { a.stale = true }
+        .Leaving => { a.reloading = false }
         // `Deck` が答える。
         .Ask(_) => return .None,
         .Select(i) => { if i < a.procs.len() { a.selected = i; a.merged = false } }
@@ -332,6 +349,8 @@ pub fn App.can(a: App, act: Act) -> bool {
         .Go(tab) => tab != a.tab && a.has(tab),
         .Merged => !a.merged && a.procs.len() > 1,
         .Toggle | .Restart | .Browse => !a.merged,
+        .Type => !a.merged && p.phase.is_live() && !(p.phase is .Stopping { .. }),
+        .Reload => !a.quitting,
         .Replay => !a.hooks.sel.is_empty() && !a.hooks.forward.is_empty(),
         .Break => a.hooks.breaking() || (!a.hooks.sel.is_empty() && !a.hooks.forward.is_empty()),
         .Hunt => a.tests.hunting() || a.tests.hunt_target() is .Some(_),
@@ -386,6 +405,7 @@ pub fn App.run_act(mut a: App, act: Act, cmds: std.sync.Channel<Cmd>) {
     let page = std.num.max<u64>(rows, 2).to_i64() - 1
     if !a.can(act) {
         if a.merged && !a.frozen && act == Act.Browse { a.flash = "ブラウザで開くプロセスを、j/k で選んでください" }
+        if act == Act.Type && !a.frozen { a.flash = if a.merged { "入力を送るプロセスを、j/k で選んでください" } else { "${a.shown().name} は動いていないので、入力を送れません" } }
         if a.merged && !a.frozen && (act == Act.Toggle || act == Act.Restart) { a.flash = "すべてのプロセスには、S 全起動、X 全停止、R 全再起動を使います。1つだけなら j/k で選んでください" }
         return
     }
@@ -441,6 +461,16 @@ pub fn App.run_act(mut a: App, act: Act, cmds: std.sync.Channel<Cmd>) {
             .Ok(url) => { a.flash = "ブラウザで開いています: $url"; a.asks.push(.Browse(url)) }
             .Err(why) => { a.flash = why }
         },
+        .Type => {
+            a.typing.set_text("")
+            a.type_to = i
+            a.mode = .Type
+        }
+        .Reload => {
+            if sure || a.stoppable() == 0 { a.asks.push(.Reload); return }
+            a.armed = .Some(act)
+            a.flash = "もう一度 L を押すと、${a.stoppable()}個のプロセスを止めて、設定を読み直します（Esc で戻る）"
+        }
         .Copy => { if a.clip() is .Some(c) { a.asks.push(.Copy(c)) } }
         .Clear => { if a.merged { a.all.clear() } else { a.procs[i].clear_log() } }
         .Palette => {
@@ -503,6 +533,27 @@ priv fn on_search(mut a: App, ev: terminal.Event, raw: [u8]) -> tui.Action {
     .Redraw
 }
 
+priv fn on_type(mut a: App, ev: terminal.Event, raw: [u8], cmds: std.sync.Channel<Cmd>) -> tui.Action {
+    let send = ""
+    if pressed(ev, 'c', terminal.MOD_CTRL) {
+        send = "\x03"
+    } else if pressed(ev, 'd', terminal.MOD_CTRL) {
+        send = "\x04"
+    } else {
+        match type_into(mut a.typing, ev, raw) {
+            // 端末で Enter を押したときと同じ文字を送る。
+            .Submit => { send = "${a.typing.text()}\r" }
+            .Cancel => { a.mode = .Normal; a.typing.set_text("") }
+            _ => {}
+        }
+    }
+    if !send.is_empty() {
+        let _ = cmds.send(.Type { proc: a.type_to, text: send })
+        a.typing.set_text("")
+    }
+    .Redraw
+}
+
 priv fn on_palette(mut a: App, ev: terminal.Event, raw: [u8], cmds: std.sync.Channel<Cmd>) -> tui.Action {
     if pressed(ev, terminal.KEY_DOWN) || pressed(ev, 'n', terminal.MOD_CTRL) { a.palette.move_by(true); return .Redraw }
     if pressed(ev, terminal.KEY_UP) || pressed(ev, 'p', terminal.MOD_CTRL) { a.palette.move_by(false); return .Redraw }
@@ -542,8 +593,10 @@ pub fn App.on_event(mut a: App, ev: terminal.Event, raw: [u8], cmds: std.sync.Ch
     a.asked = std.mem.replace(mut a.armed, .None)
     if (a.asked is .Some(_)) && pressed(ev, terminal.KEY_ESCAPE) { a.asked = .None; return .Redraw }
     // どこにいても、Ctrl-c では終われるようにする。
-    if pressed(ev, 'c', terminal.MOD_CTRL) { a.run_act(.Quit, cmds); return .Redraw }
+    // プロセスに入力している間だけは、そのプロセスに送る。
+    if a.mode != Mode.Type && pressed(ev, 'c', terminal.MOD_CTRL) { a.run_act(.Quit, cmds); return .Redraw }
     match a.mode {
+        .Type => return on_type(mut a, ev, raw, cmds),
         .Search => return on_search(mut a, ev, raw),
         .Palette => return on_palette(mut a, ev, raw, cmds),
         .Help => { a.mode = .Normal; return .Redraw }
@@ -742,15 +795,30 @@ priv fn draw_palette(mut a: App, mut v: tui.View<Msg>) {
     }
 }
 
+/// 送る前の入力。相手が文字を隠す設定なら、ここでも隠す。
+priv fn typed_text(a: App) -> str {
+    let text = a.typing.text()
+    if !a.procs[a.type_to].masked { return text.clone() }
+    let out = ""
+    for _ in text.chars() { out.push("•") }
+    out
+}
+
 priv fn draw_bottom(mut a: App, mut v: tui.View<Msg>) {
     let th = v.theme()
     if a.quitting {
-        v.text(" プロセスを停止しています…  もう一度 q を押すと強制終了します", foreground: th.warn.foreground, height: .fixed(1), width: .Fill)
+        v.text(if a.reloading { " 設定を読み直すため、プロセスを停止しています…  q を押すと、待たずに止めます" } else { " プロセスを停止しています…  もう一度 q を押すと強制終了します" }, foreground: th.warn.foreground, height: .fixed(1), width: .Fill)
     } else if a.mode == Mode.Search {
         v.row(width: .Fill, height: .fixed(1), gap: 1, padding: .x(1)) { v =>
             v.text("検索", foreground: th.accent.foreground, bold: true, height: .fixed(1))
             v.text("${a.search.text()}▏", width: .Fill, height: .fixed(1), foreground: th.text.foreground)
             v.text("Enter 確定  Esc 取消", height: .fixed(1), foreground: th.quiet.foreground)
+        }
+    } else if a.mode == Mode.Type {
+        v.row(width: .Fill, height: .fixed(1), gap: 1, padding: .x(1)) { v =>
+            v.text("${a.procs[a.type_to].name} に入力", foreground: th.accent.foreground, bold: true, height: .fixed(1))
+            v.text("${typed_text(a)}▏", width: .Fill, height: .fixed(1), foreground: th.text.foreground)
+            v.text("Enter 送る  ^c ^d も送る  Esc 戻る", height: .fixed(1), foreground: th.quiet.foreground)
         }
     } else if !a.flash.is_empty() {
         v.text(" ${a.flash}", foreground: if a.armed is .Some(_) { th.warn.foreground } else { th.accent.foreground }, height: .fixed(1), width: .Fill)
@@ -778,7 +846,7 @@ pub fn bottom_hints(a: App, width: u64) -> Vec<tui.kit.KeyHint> {
         for d in a.defs {
             if d.rank != rank || d.short.is_empty() || (d.tab is .Some(t) && t != a.tab) { continue }
             // 巻き戻し中は、そのままの意味で使えるものが少ない。上の3つと、戻り方だけにする。
-            if a.frozen || !a.can(d.act) { continue }
+            if a.frozen || !a.can(d.act) || (d.act == Act.Reload && !a.stale) { continue }
             rest.push(tui.kit.KeyHint { key: d.keys.split(" ")[0].clone(), label: d.short.clone() })
         }
     }
@@ -851,7 +919,7 @@ pub fn App.draw(mut a: App, mut v: tui.View<Msg>) {
     a.log_rows = rows.to_u64().saturating_sub(4)
     let live = a.live_count()
     v.col(width: .Fill, height: .Fill) { v =>
-        draw_top(a, mut v, if a.banner.is_empty() { "${a.source}  $live/${a.procs.len()} 稼働中" } else { a.banner.clone() })
+        draw_top(a, mut v, if a.banner.is_empty() { "${if a.stale { "設定が変わりました  " } else { "" }}${a.source}  $live/${a.procs.len()} 稼働中" } else { a.banner.clone() })
         match a.tab {
             .Procs => v.row(width: .Fill, height: .Fill) { v =>
                 draw_list(mut a, mut v, list_width(cols))

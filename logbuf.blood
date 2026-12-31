@@ -28,6 +28,12 @@ priv enum Esc {
     One,
 }
 
+/// 行の中でカーソルが動いたときだけ使う、1桁分の文字。全角の右半分は空の文字列。
+priv struct Cell {
+    text: str,
+    style: tui.Style,
+}
+
 pub struct LogBuf {
     priv lines: std.VecDeque<Vec<Seg>>,
     /// これまでに捨てた行数。行番号は捨てた分も数えるので、古い行が消えても表示位置がずれない。
@@ -40,6 +46,11 @@ pub struct LogBuf {
     priv esc: Esc,
     priv params: std.bytes.Bytes,
     priv return_pending: bool,
+    /// 書きかけの行を桁ごとに持つ。対話型の画面が、行の途中を書き直したときだけ使う。
+    priv cells: Vec<Cell>,
+    priv editing: bool,
+    /// 次に書く桁。`editing` のときだけ使う。
+    priv at: u64,
 }
 
 pub fn LogBuf.new() -> LogBuf {
@@ -54,10 +65,13 @@ pub fn LogBuf.new() -> LogBuf {
         esc: .None,
         params: std.bytes.Bytes.new(),
         return_pending: false,
+        cells: [],
+        editing: false,
+        at: 0,
     }
 }
 
-priv fn has_open_line(b: LogBuf) -> bool { b.segs.len() > 0 || b.pending.len() > 0 }
+priv fn has_open_line(b: LogBuf) -> bool { b.segs.len() > 0 || b.pending.len() > 0 || b.cells.len() > 0 }
 
 /// 改行まで届いた最後の行の次の番号。
 pub fn LogBuf.complete_end(b: LogBuf) -> u64 { b.dropped + b.lines.len() }
@@ -102,6 +116,7 @@ pub fn LogBuf.line(b: LogBuf, n: u64) -> Vec<Seg> {
         return if b.lines.get(i) is .Some(l) { l.to_owned() } else { [] }
     }
     if i > b.lines.len() { return [] }
+    if b.editing { return cell_segs(b.cells) }
     let out = b.segs.clone()
     if b.pending.len() > 0 {
         out.push(Seg { text: clean_text(b.pending.view_of()), style: b.style })
@@ -116,16 +131,121 @@ pub fn LogBuf.clear(mut b: LogBuf) {
     b.pending.clear()
     b.line_bytes = 0
     b.col = 0
+    stop_editing(mut b)
 }
+
+priv fn stop_editing(mut b: LogBuf) {
+    b.editing = false
+    b.cells.clear()
+    b.at = 0
+}
+
+/// 同じ見た目が続く桁をまとめる。
+priv fn cell_segs(cells: Vec<Cell>) -> Vec<Seg> {
+    let out: Vec<Seg> = []
+    for c in cells {
+        let n = out.len()
+        if n > 0 && out[n - 1].style == c.style { out[n - 1].text.push(c.text) } else { out.push(Seg { text: c.text.clone(), style: c.style }) }
+    }
+    out
+}
+
+/// 1行に持つ桁数の上限。
+priv const EDIT_MAX: u64 = 4096
+
+/// 書きかけの行を、桁ごとに書き換えられる形にする。
+priv fn start_editing(mut b: LogBuf) {
+    if b.editing { return }
+    flush_seg(mut b)
+    let segs = std.mem.take(mut b.segs)
+    b.editing = true
+    b.at = 0
+    for s in segs {
+        for c in s.text.chars() { put_cell(mut b, std.text.from_scalar(c), s.style) }
+    }
+}
+
+/// 今の桁に1文字書き、書いた分だけ進む。
+priv fn put_cell(mut b: LogBuf, ch: str, style: tui.Style) {
+    let wide = ui.tokens.str_width_with(ch, .Unicode)
+    if wide == 0 {
+        // 前の文字に重なる記号。
+        if b.at > 0 && b.at <= b.cells.len() {
+            let k = b.at - 1
+            if b.cells[k].text.is_empty() && k > 0 { k -= 1 }
+            b.cells[k].text.push(ch)
+        }
+        return
+    }
+    if b.at + wide > EDIT_MAX { return }
+    while b.cells.len() < b.at + wide { b.cells.push(Cell { text: " ", style: tui.Style.plain() }) }
+    // 全角の片方だけを書き換えるなら、残る側は空白にする。
+    if b.cells[b.at].text.is_empty() && b.at > 0 { b.cells[b.at - 1].text = " " }
+    let after = b.at + wide
+    if after < b.cells.len() && b.cells[after].text.is_empty() { b.cells[after].text = " " }
+    for k in b.at..after { b.cells[k] = Cell { text: "", style } }
+    b.cells[b.at].text = ch.clone()
+    b.at = after
+}
+
+/// 行の中でのカーソルの移動と、文字の削除と挿入。それ以外の指示は無視する。
+priv fn edit_line(mut b: LogBuf, how: u8) {
+    let ns = sgr_numbers(b.params.view_of())
+    if ns.is_empty() { return }
+    let n = std.num.clamp<u64>(ns[0], 1, EDIT_MAX)
+    match how {
+        'D' | 'G' => {
+            start_editing(mut b)
+            b.at = if how == 'G' { n - 1 } else { b.at.saturating_sub(n) }
+        }
+        // 右への移動と削除は、行の途中にいるときだけ意味がある。
+        'C' => { if b.editing { b.at = std.num.min<u64>(b.at + n, EDIT_MAX) } }
+        'K' | 'J' => {
+            if !b.editing { return }
+            if ns[0] == 0 { b.cells.truncate(b.at) } else if ns[0] == 2 { b.cells.clear() }
+        }
+        'P' => {
+            if !b.editing { return }
+            let kept: Vec<Cell> = []
+            for k in 0..b.cells.len() { if k < b.at || k >= b.at + n { kept.push(b.cells[k].clone()) } }
+            b.cells = kept
+        }
+        '@' => {
+            if !b.editing { return }
+            if b.at >= b.cells.len() { return }
+            let wider: Vec<Cell> = []
+            for k in 0..b.cells.len() {
+                if k == b.at { for _ in 0..n { wider.push(Cell { text: " ", style: tui.Style.plain() }) } }
+                wider.push(b.cells[k].clone())
+            }
+            wider.truncate(EDIT_MAX)
+            b.cells = wider
+        }
+        _ => {}
+    }
+}
+
+/// UTF-8 の先頭のバイトから分かる、1文字の長さ。
+priv fn char_len(c: u8) -> u64 { if c >= 0xF0u8 { 4 } else if c >= 0xE0u8 { 3 } else if c >= 0xC0u8 { 2 } else { 1 } }
 
 priv fn flush_seg(mut b: LogBuf) {
     if b.pending.len() == 0 { return }
+    if b.editing {
+        let text = clean_text(b.pending.view_of())
+        b.pending.clear()
+        for c in text.chars() { put_cell(mut b, std.text.from_scalar(c), b.style) }
+        return
+    }
     b.segs.push(Seg { text: clean_text(b.pending.view_of()), style: b.style })
     b.pending.clear()
 }
 
 priv fn end_line(mut b: LogBuf) {
     flush_seg(mut b)
+    if b.editing {
+        b.segs = cell_segs(b.cells)
+        stop_editing(mut b)
+    }
     let line = std.mem.take(mut b.segs)
     if b.lines.len() >= LOG_MAX_LINES {
         let _ = b.lines.pop_front()
@@ -145,6 +265,13 @@ priv fn put(mut b: LogBuf, c: u8) {
         b.pending.clear()
         b.line_bytes = 0
         b.col = 0
+        stop_editing(mut b)
+    }
+    if b.editing {
+        b.pending.push_byte(c)
+        if b.pending.len() >= char_len(b.pending.view_of()[0]) { flush_seg(mut b) }
+        b.col = b.at
+        return
     }
     // UTF-8 の途中では区切らない。
     if b.line_bytes >= LOG_MAX_LINE_BYTES && (c & 0xC0u8) != 0x80u8 { end_line(mut b) }
@@ -192,6 +319,8 @@ pub fn LogBuf.push(mut b: LogBuf, bytes: [u8]) {
                     if c == 'm' {
                         flush_seg(mut b)
                         b.style = apply_sgr(b.style, b.params.view_of())
+                    } else if !b.return_pending || c == 'G' {
+                        edit_line(mut b, c)
                     }
                     b.esc = .None
                 } else if c == 0x1Bu8 {
@@ -219,6 +348,8 @@ priv fn push_plain(mut b: LogBuf, c: u8) {
         0x1Bu8 => { b.esc = .Start }
         '\n' => end_line(mut b),
         '\r' => { b.return_pending = true }
+        // 1文字戻る。
+        0x08u8 => { if !b.return_pending { start_editing(mut b); b.at = b.at.saturating_sub(1) } }
         '\t' => {
             let n = 8 - b.col % 8
             for _ in 0..n { put(mut b, ' ') }

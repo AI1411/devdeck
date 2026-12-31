@@ -21,7 +21,7 @@ priv const RETRY_MAX_SECS: u64 = 30
 pub const RETRY_RESET_NS: u64 = 60_000_000_000
 
 /// 裏側のタスクへの指示。番号は設定ファイルに書かれた順。
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum Cmd {
     /// 止まっている依存先も起動する。
     Start(u64),
@@ -36,6 +36,8 @@ pub enum Cmd {
     /// 準備完了を確かめた結果。
     Probed { proc: u64, gen: u64, ok: bool },
     Resize { rows: u16, cols: u16 },
+    /// プロセスの端末に、この文字をそのまま送る。
+    Type { proc: u64, text: str },
     /// すべて止めて終わる。
     Shutdown,
     /// 猶予を待たずに強制終了して終わる。
@@ -421,8 +423,8 @@ pub fn Core.command(mut c: Core, specs: Vec<ProcSpec>, cmd: Cmd, now: u64, mut o
             c.slots[i].next_probe = now + PROBE_EVERY_NS
             if ok { c.mark_ready(i, mut out) }
         }
-        // 端末の大きさは、外側が変える。
-        .Resize { .. } => {}
+        // 端末の大きさと入力は、外側が扱う。
+        .Resize { .. } | .Type { .. } => {}
         .Shutdown => {
             c.quitting = true
             for i in 0..n { c.request_stop(i, now, true, mut out) }

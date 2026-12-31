@@ -49,7 +49,7 @@ test "turns colour codes into styles, also when split between reads" {
 
 test "drops other escape sequences and control bytes" {
     let b = LogBuf.new()
-    b.push("\x1b]0;title\x07A\x1b[2K\x1b[?25lB\x1b]8;;http://x\x1b\\C\x1b(B\x08D\n")
+    b.push("\x1b]0;title\x07A\x1b[2K\x1b[?25lB\x1b]8;;http://x\x1b\\C\x1b(BD\x07\n")
     assert line_text(b, 0) == "ABCD"
 }
 
@@ -98,4 +98,42 @@ test "wraps styled segments without losing text" {
     assert text == ["abcd", "日本e", "f"]
     assert rows[1][0].style == b.line(0)[1].style
     assert wrap_segs([], 5).len() == 1 && wrap_segs(b.line(0), 80).len() == 1
+}
+
+test "follows the cursor inside a line" {
+    let cases: Vec<(str, str)> = [
+        // Python 3.13 の対話画面。1文字ごとに、行を先頭から書き直す。
+        ("\x1b[1;35m>>> \x1b[0m\x1b[4D\x1b[?25h\x1b[4C\x1b[4D\x1b[1;35m>>> \x1b[0m'日本\x1b[9D\x1b[9C\x1b[9D>>> '日本'\x1b[10D\n\r", ">>> '日本'"),
+        // Node.js。
+        ("\x1b[1G\x1b[0J> \x1b[3G6*7\r\r\n", "> 6*7"),
+        ("abc\x08 \x08\n", "ab "),
+        ("abcdef\x1b[4D\x1b[K!\n", "ab!"),
+        ("abcdef\x1b[4D\x1b[2P\n", "abef"),
+        ("abc\x1b[2D\x1b[@x\n", "axbc"),
+        // 全角の片方を書き換える。
+        ("日本\x1b[3Dx\n", " x本"),
+        ("a\x1b[5Gb\n", "a   b"),
+        ("abc\x1b[99999999D\x1b[99999999C\n", "abc"),
+        // カーソルを動かさない指示では、何も変わらない。
+        ("ab\x1b[K\x1b[Cc\n", "abc"),
+    ]
+    for c in cases {
+        let b = LogBuf.new()
+        b.push(c.0)
+        assert line_text(b, 0) == c.1
+        // 1バイトずつ届いても同じ。
+        let slow = LogBuf.new()
+        let bytes = std.bytes.of_str(c.0)
+        for i in 0..bytes.len() { slow.push(bytes[i..i + 1]) }
+        assert line_text(slow, 0) == c.1
+    }
+}
+
+test "a rewritten line keeps its colours and the next line starts fresh" {
+    let b = LogBuf.new()
+    b.push("\x1b[31mred\x1b[0m!\x1b[1Dplain\n10%\r20%\nnext")
+    assert line_text(b, 0) == "redplain"
+    assert b.line(0)[0].text == "red" && b.line(0)[0].style.foreground == ui.tokens.PackedColor.ansi(1)
+    assert line_text(b, 1) == "20%"
+    assert line_text(b, 2) == "next"
 }

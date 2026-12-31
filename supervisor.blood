@@ -33,6 +33,12 @@ pub enum Msg {
     Ask(Inquiry),
     /// 画面の下に出す、裏側からの知らせ。
     Tip(str),
+    /// 入力した文字を表示しない設定（パスワードの入力など）に変わった、または戻った。
+    Masked { proc: u64, on: bool },
+    /// 設定ファイルが変わった。
+    Stale,
+    /// 外から終わるよう頼まれた。
+    Leaving,
     /// すべてのプロセスが終わり、このタスクも終わる。
     AllStopped,
     /// 一覧の行がクリックされた。
@@ -59,6 +65,10 @@ priv struct Slot {
     /// 出力を行に分ける。ファイルに書くか、文字列を待つときだけ使う。
     lines: LogBuf,
     file: Option<LogFile> = .None,
+    /// まだ送れていない入力。
+    typed: std.bytes.Bytes,
+    /// 入力した文字を表示しない設定か。最後に知らせたもの。
+    masked: bool = false,
 }
 
 /// 停止に使うシグナルと、その番号。
@@ -233,6 +243,8 @@ priv fn spawn_slot(
     if !started { return }
     sv.slots[i].status = .None
     sv.slots[i].lines = LogBuf.new()
+    sv.slots[i].typed.clear()
+    sv.slots[i].masked = false
     sv.slots[i].watched = try {
         std.sys.Poll.register(mut sv.poller, sv.slots[i].fd, token_of(i), std.sys.Interest.of(.Readable))?
         true
@@ -330,6 +342,37 @@ priv fn read_slot(
     ReadEnd { more, found }
 }
 
+/// 溜めておく入力の上限。読まないプロセスに送り続けても、増え続けないようにする。
+priv const TYPED_MAX: u64 = 64 * 1024
+
+/// 溜まっている入力を送れるだけ送り、文字を隠す設定が変わっていれば知らせる。
+priv fn type_slot(mut s: Slot, i: u64, out: std.sync.Channel<Msg>, waker: terminal.Waker) needs { pty.PtySys, std.os.Libc, terminal.TermWakeSys } {
+    let held = move s.pty
+    if move held is .Some(p) {
+        while s.typed.len() > 0 {
+            let n = try { p.write_some(s.typed.view_of())? } catch {
+                std.sys.IoError { kind, .. } => {
+                    // 相手がまだ読んでいないだけなら、次の巡回で続きを送る。
+                    if !(kind is .WouldBlock) { s.typed.clear() }
+                    0
+                }
+            }
+            if n == 0 { break }
+            let rest = s.typed.view_of()[n..s.typed.len()].to_vec()
+            s.typed.clear()
+            s.typed.push_bytes(rest)
+        }
+        let masked = p.line_mode() is .CanonicalNoEcho
+        s.pty = .Some(move p)
+        if masked != s.masked {
+            s.masked = masked
+            tell(out, waker, .Masked { proc: i, on: masked })
+        }
+    } else {
+        s.pty = .None
+    }
+}
+
 priv fn outcome_of(status: pty.ExitStatus) -> Outcome {
     match status {
         .Exited(code) => .Code(code),
@@ -376,6 +419,7 @@ priv fn tend_slot(
     perform(mut sv, std.mem.take(mut todo), probes, out, waker)
     let got = read_slot(mut sv.slots[i], i, awaited, out, waker)
     if got.found { sv.core.mark_ready(i, mut todo) }
+    if sv.slots[i].status is .None { type_slot(mut sv.slots[i], i, out, waker) }
     let eof = if sv.slots[i].pty is .Some(p) { p.is_eof() } else { true }
     if eof { unwatch(mut sv, i) }
 
@@ -430,7 +474,7 @@ pub fn supervise(
     let poller = pollers.recv() catch { std.sync.ChannelClosed { .. } => return }
     let sv = Supervisor { core: Core.new(specs.len()), specs: specs.clone(), slots: [], poller: move poller, size }
     for i in 0..specs.len() {
-        let slot = Slot { lines: LogBuf.new() }
+        let slot = Slot { lines: LogBuf.new(), typed: std.bytes.Bytes.new() }
         if log_dir is .Some(dir) {
             slot.file = try {
                 .Some(LogFile.open(dir, file_name_for(specs[i].name, i))?)
@@ -453,6 +497,9 @@ pub fn supervise(
             match cmds.try_recv() {
                 .Ok(cmd) => {
                     if cmd is .Resize { rows, cols } { resize(mut sv, rows, cols) }
+                    if cmd is .Type { proc, text } && proc < sv.slots.len() && sv.core.slots[proc].live && sv.slots[proc].typed.len() + text.len() <= TYPED_MAX {
+                        sv.slots[proc].typed.push_str(text)
+                    }
                     sv.core.command(specs, cmd, now, mut todo)
                 }
                 .Err(e) => {
@@ -473,7 +520,9 @@ pub fn supervise(
         let live = false
         let stopping = false
         let starting = false
+        let typing = false
         let retry_at = std.u64.MAX
+        for s in sv.slots { if s.typed.len() > 0 { typing = true } }
         for s in sv.core.slots {
             if s.retry_at != 0 { retry_at = std.num.min<u64>(retry_at, s.retry_at) }
             if s.live {
@@ -485,7 +534,7 @@ pub fn supervise(
         if sv.core.quitting && !live { break }
         let wait: Option<u64> = if more {
             .Some(0)
-        } else if stopping {
+        } else if stopping || typing {
             .Some(STOP_POLL_NS)
         } else if starting {
             .Some(READY_POLL_NS)

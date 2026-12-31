@@ -162,7 +162,7 @@ priv fn copy_out(c: Clip, mux: terminal.Mux) -> str needs { std.sys.Stdio } {
 }
 
 /// 画面が頼んだ仕事を行う。
-priv fn do_asks(mut d: Deck, base_dir: str, tests: std.sync.Channel<TestCmd>, replays: std.sync.Channel<HookCmd>, answers: std.sync.Channel<Answer>, db_ctl: std.sync.Channel<u8>, urls: std.sync.Channel<str>, mux: terminal.Mux) needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
+priv fn do_asks(mut d: Deck, file: str, cmds: std.sync.Channel<Cmd>, base_dir: str, tests: std.sync.Channel<TestCmd>, replays: std.sync.Channel<HookCmd>, answers: std.sync.Channel<Answer>, db_ctl: std.sync.Channel<u8>, urls: std.sync.Channel<str>, mux: terminal.Mux) needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
     let asks = std.mem.take(mut d.app.asks)
     for ask in asks {
         match ask {
@@ -176,6 +176,16 @@ priv fn do_asks(mut d: Deck, base_dir: str, tests: std.sync.Channel<TestCmd>, re
             .Tell(a) => { let _ = answers.try_send(a.clone()) }
             .Hook(cmd) => { let _ = replays.send(cmd.clone()) }
             .Test(cmd) => { let _ = tests.send(cmd.clone()) }
+            .Reload => {
+                let why = try { let _ = load(file)?; "" } catch { ConfigError { msg } => std.text.lines(msg)[0].clone() }
+                if why.is_empty() {
+                    d.app.reloading = true
+                    d.app.quitting = true
+                    let _ = cmds.send(.Shutdown)
+                } else {
+                    d.app.flash = "設定を読み直せません（今の設定で動かし続けます）: $why"
+                }
+            }
             .Browse(url) => { let _ = urls.try_send(url.clone()) }
             .Copy(c) => { d.app.flash = copy_out(c, mux) }
             // 画面の側で済んでいる。
@@ -245,9 +255,11 @@ priv fn watch_signals(
     stop: std.sync.Channel<u8>,
     cmds: std.sync.Channel<Cmd>,
     kick: std.sys.Waker,
-) needs { std.sys.Signals } {
+    out: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+) needs { std.sys.Signals, terminal.TermWakeSys } {
     let signals = open_signals() catch { std.sys.IoError { .. } => return }
-    read_signals(signals, stop, cmds, kick)
+    read_signals(signals, stop, cmds, kick, out, waker)
     std.sys.Signals.close(move signals) catch { std.sys.IoError { .. } => return }
 }
 
@@ -256,11 +268,15 @@ priv fn read_signals(
     stop: std.sync.Channel<u8>,
     cmds: std.sync.Channel<Cmd>,
     kick: std.sys.Waker,
-) needs { std.sys.Signals } {
+    out: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+) needs { std.sys.Signals, terminal.TermWakeSys } {
     let asked = false
     while !stop.is_closed() {
         let got = std.sys.Signals.wait(signals, .Some(SIGNAL_POLL_NS)) catch { std.sys.IoError { .. } => return }
         if got is .Some(_) {
+            // 設定を読み直している途中でも、起動し直さずに終わる。
+            tell(out, waker, .Leaving)
             let _ = cmds.send(if asked { .Kill } else { .Shutdown })
             asked = true
             kick.wake()
@@ -268,7 +284,32 @@ priv fn read_signals(
     }
 }
 
+/// 設定ファイルを見に行く間隔。
+priv const CONFIG_POLL_NS: u64 = 1_000_000_000
+
+/// 更新の時刻と大きさ。なければ 0。
+priv fn stamp(path: str) -> (i64, u64) needs { std.sys.Fs } {
+    try { let s = std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?; (s.modified.ns, s.len) } catch { std.sys.IoError { .. } => (0, 0) }
+}
+
+/// 設定ファイルと、そこから読んだファイルの変更を知らせる。
+priv fn watch_config(files: Vec<str>, stop: std.sync.Channel<u8>, out: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.sys.Fs, terminal.TermWakeSys } {
+    let seen: Vec<(i64, u64)> = []
+    for f in files { seen.push(stamp(f)) }
+    while !stop.is_closed() {
+        let _ = stop.recv_timeout(CONFIG_POLL_NS)
+        for i in 0..files.len() {
+            let now = stamp(files[i])
+            // 保存の途中で、一瞬なくなることがある。
+            if now == seen[i] || now.0 == 0 { continue }
+            seen[i] = now
+            tell(out, waker, .Stale)
+        }
+    }
+}
+
 priv fn side_jobs(
+    file: str,
     cfg: Config,
     go_dir: str,
     tmp: str,
@@ -290,7 +331,11 @@ priv fn side_jobs(
     let hooks = hook_dir(cfg.base_dir)
     let plan = break_plan_of(cfg)
     let names: Vec<str> = []
-    for p in cfg.procs { names.push(p.name.clone()) }
+    let sources: Vec<str> = [file.clone()]
+    for p in cfg.procs {
+        names.push(p.name.clone())
+        for f in p.env_files { if !sources.contains(f) { sources.push(f.clone()) } }
+    }
     scope {
         let jobs: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
         if !go_dir.is_empty() {
@@ -309,10 +354,14 @@ priv fn side_jobs(
         }
         if !db_url.is_empty() { jobs.push(fork { watch_db(db_url, db_ctl, inbox, waker) }) }
         jobs.push(fork { url_opener(urls, stop, inbox, waker) })
-        jobs.push(fork { watch_signals(stop, cmds, kick) })
+        jobs.push(fork { watch_signals(stop, cmds, kick, inbox, waker) })
+        jobs.push(fork { watch_config(sources, stop, inbox, waker) })
         for j in move jobs { j.join_ok() }
     }
 }
+
+/// `run_deck` が、設定を読み直して続けるよう頼むときに返す値。終了コードには使わない。
+priv const RELOAD: u8 = 200
 
 priv fn run_deck(file: str, cfg: Config) -> u8 needs {
     std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.ProcSys, std.sys.Random, std.sys.Dns,
@@ -383,13 +432,13 @@ priv fn run_deck(file: str, cfg: Config) -> u8 needs {
         for _ in 0u64..3 { probers.push(fork { probe_worker(probes, cmds, kick) }) }
         let watcher = fork { watch_files(specs, stop, cmds, kick, inbox, ui_waker) }
         let meter = fork { watch_stats(stop, inbox, ui_waker) }
-        let side = fork { side_jobs(cfg, go_dir, tmp, db_url, raw, stop, tests, replays, answers, db_ctl, urls, inbox, ui_waker, cmds, kick) }
+        let side = fork { side_jobs(file, cfg, go_dir, tmp, db_url, raw, stop, tests, replays, answers, db_ctl, urls, inbox, ui_waker, cmds, kick) }
         let status = tui.run(
             mut rt, mut deck, config, wake, inbox,
             { mut d, mut v =>
                 if d.app.tab == Tab.Hooks { d.app.hooks.load(hooks) }
                 // 届いたものから頼まれた仕事（外からの質問への答え）は、描く前に済ませる。
-                do_asks(mut d, base_dir, tests, replays, answers, db_ctl, urls, mux)
+                do_asks(mut d, file, cmds, base_dir, tests, replays, answers, db_ctl, urls, mux)
                 d.draw(std.sys.Clock.now(), mut v)
                 let size = pty_size(v.width(), v.height())
                 if size != d.app.sent_size {
@@ -401,7 +450,7 @@ priv fn run_deck(file: str, cfg: Config) -> u8 needs {
             { mut d, move msg => d.apply(std.sys.Clock.now(), move msg) },
             { mut d, ev, raw =>
                 let act = d.on_event(std.sys.Clock.now(), ev, raw, cmds)
-                do_asks(mut d, base_dir, tests, replays, answers, db_ctl, urls, mux)
+                do_asks(mut d, file, cmds, base_dir, tests, replays, answers, db_ctl, urls, mux)
                 kick.wake()
                 act
             },
@@ -423,7 +472,7 @@ priv fn run_deck(file: str, cfg: Config) -> u8 needs {
         watcher.join_ok()
         meter.join_ok()
         side.join_ok()
-        if status == 0 { 0 } else { 1 }
+        if status != 0 { 1 } else if deck.app.reloading { RELOAD } else { 0 }
     }
 }
 
@@ -480,12 +529,22 @@ pub fn main() -> u8 {
                     std.sys.Stdio.eprintln("devdeck: 端末で直接実行してください（パイプやリダイレクトでは使えません）")
                     return 1
                 }
-                run_deck(file, cfg) catch {
+                let code = run_deck(file, cfg) catch {
                     e => {
                         std.sys.Stdio.eprintln("devdeck: $e")
                         1
                     }
                 }
+                while code == RELOAD {
+                    let next = load_or_tell(file) ?? return 2
+                    code = run_deck(file, next) catch {
+                        e => {
+                            std.sys.Stdio.eprintln("devdeck: $e")
+                            1
+                        }
+                    }
+                }
+                code
             }
         }
     }
