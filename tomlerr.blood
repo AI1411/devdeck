@@ -1,0 +1,43 @@
+/// TOML の文法の誤りを、直し方が分かる文にする。
+namespace devdeck
+
+priv fn toml_reason(msg: str) -> str {
+    match msg {
+        "expected a value" => "値がありません。文字列は \"…\" で囲んでください",
+        "unterminated string" => "文字列が閉じていません。最後に \" が要ります",
+        "unterminated array" | "expected ',' or ']' in an array" => "[ ] の中の区切りが正しくありません。値を , で区切り、最後を ] で閉じてください",
+        "unterminated inline table" | "expected ',' or '}' in an inline table" => "{ } の中の区切りが正しくありません。項目を , で区切り、最後を } で閉じてください",
+        "inline tables must stay on one line" | "inline tables must stay on one line and end with '}'" => "{ } は1行で書いてください",
+        "an inline table cannot have a trailing comma" => "{ } の最後に , は書けません",
+        "expected '=' after a key" => "項目名の後に = がありません",
+        "expected a key" | "invalid character at the start of a key" => "項目名がありません",
+        "expected a newline after the statement" => "値の後に余分な文字があります",
+        "duplicate key" => "同じ項目が2回書かれています",
+        "table is defined more than once" => "同じ見出しが2回書かれています。プロセスを増やすときは [[process]] と書いてください",
+        "expected ']]' to close the array-of-tables header" => "見出しが閉じていません。[[process]] のように ]] で閉じてください",
+        "expected ']' to close the table header" => "見出しが閉じていません。[log] のように ] で閉じてください",
+        "invalid escape in a string" | "unterminated escape" => "\\ の使い方が正しくありません。\\ そのものは \\\\ と書くか、'…' で囲んでください",
+        "a decimal integer cannot have a leading zero" => "数の先頭に 0 は書けません",
+        "expected a number" | "expected a digit" | "invalid number" | "invalid float" => "数の書き方が正しくありません",
+        "control character in a string" | "control character in a comment" => "使えない制御文字が入っています",
+        _ => "TOML の書き方が正しくありません（$msg）",
+    }
+}
+
+/// 誤りのある行と、その位置を示す印を付ける。
+pub fn toml_message(text: str, e: toml.Error) -> str {
+    let at = std.num.min<u64>(e.offset, text.len())
+    let from = if text[0..at].contains("\n") { (text[0..at].rfind("\n") ?? 0) + 1 } else { 0 }
+    let to = from + (text[from..text.len()].find("\n") ?? text.len() - from)
+    // 閉じ忘れた文字列は、行の終わりで「制御文字がある」と報告される。
+    let open = e.msg == "control character in a string" && at < text.len() && std.bytes.of_str(text)[at] == '\n'
+    let head = "${e.line}行${e.col}列: ${toml_reason(if open { "unterminated string" } else { e.msg })}"
+    let line = text[from..to]
+    // 長い行は、画面で折り返して印がずれるので出さない。
+    if line.trim().is_empty() || line.len() > 200 || at > to { return head }
+    let lead = clean_text(std.bytes.of_str(text[from..at]))
+    let shown = clean_text(std.bytes.of_str(line))
+    let mark = ""
+    for _ in 0..ui.tokens.str_width_with(lead, .Unicode) { mark.push(" ") }
+    "$head\n    ${shown.trim_end()}\n    $mark^"
+}
