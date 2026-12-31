@@ -34,6 +34,33 @@ test "log files are private, rotate and keep three" {
     }
 }
 
+test "saved data stays out of git" {
+    provide { std.sys.Host } {
+        in_temp("ignore") { dir =>
+            private_dir("$dir/.devdeck/webhooks")?
+            assert std.sys.Fs.read_text("$dir/.devdeck/.gitignore")?.ends_with("\n*\n")
+            std.sys.Fs.write("$dir/.devdeck/.gitignore", std.bytes.of_str("mine\n"))?
+            private_dir("$dir/.devdeck/logs")?
+            assert std.sys.Fs.read_text("$dir/.devdeck/.gitignore")? == "mine\n"
+            private_dir("$dir/logs")?
+            assert !std.sys.Fs.exists("$dir/.gitignore")? && !std.sys.Fs.exists("$dir/logs/.gitignore")?
+        }?
+    }
+}
+
+test "finds places that do not exist" {
+    provide { std.sys.Host } {
+        in_temp("places") { dir =>
+            put_file("$dir/web/a.txt", "")?
+            let text = "[[process]]\nname = \"a\"\ncommand = \"x\"\ncwd = \"nope\"\n[[process]]\nname = \"b\"\ncommand = \"x\"\nwatch = { paths = [\"web\", \"src\"] }\n[test]\ndir = \"web/a.txt\"\n[[plugin]]\nfile = \"p.lua\"\n"
+            let cfg = parse_config(text, dir) catch { ConfigError { .. } => { assert false; return } }
+            let got = ""
+            for f in path_findings(cfg) { got.push("${f.title}\n") }
+            assert got == "a の cwd がない: $dir/nope\nb の watch のフォルダがない: $dir/src\n[test] のフォルダがない: $dir/web/a.txt\nプラグインのファイルがない: $dir/p.lua\n"
+        }?
+    }
+}
+
 test "file names stay inside the folder and do not collide" {
     assert file_name_for("api", 0) == "api"
     assert file_name_for("日本語", 0) == "日本語"

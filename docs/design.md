@@ -81,6 +81,9 @@ autostart = true                              # 既定は true
 depends_on = ["db"]                           # P1
 restart = "on-failure"                        # P1: never / on-failure / always
 watch = { paths = ["cmd", "internal"], ignore = ["**/*_test.go"] }  # P1
+env_file = [".env", ".env.local"]             # P7: 後のファイルと env を優先
+stop_signal = "INT"                           # P7: TERM / INT / QUIT / HUP
+stop_timeout = 30                             # P7: 1〜300秒。既定は5
 url = "http://localhost:8080/"                # P6: ブラウザで開く URL
 
 [log]                                         # P1
@@ -127,7 +130,7 @@ theme = "auto"                                # dark / light / auto
 | 終了はファイル記述子の通知だけではわからない | 動作中は200ms、停止中は20msごとに確認する。止まっていれば待つだけで、CPUは使わない |
 | 画面全体を描き直すツールの出力は、行のログとして崩れる | 対象外とする。必要になったら `pkg/vt` による端末表示を検討する |
 | Blood の実行時エラー（範囲外アクセスなど）は、1か所で起きても devdeck 全体が終わる | 外から届く値は範囲を確かめてから使う。突然終わった場合も、PTYが閉じて子に SIGHUP が届く |
-| PostgreSQL は、接続が残っていると SIGTERM では終わらない | devdeck 自身の監視用の接続は、プロセスを止めるときに切り、2秒後につなぎ直す。ほかのプロセスの接続が残っていれば、待ち時間の後に強制終了になる |
+| PostgreSQL は、接続が残っていると SIGTERM では終わらない | devdeck 自身の監視用の接続は、プロセスを止めるときに切り、2秒後につなぎ直す。ほかのプロセスの接続が残っていれば、待ち時間の後に強制終了になる。`stop_signal = "INT"` なら、接続を切って終わる |
 | `Poller` や `Pty` のように一度だけ使う値は、並行タスクへ直接渡せない | チャネルに入れて渡す |
 | Blood はプレアルファで、版の間に互換性がない | `package.blood` で 0.0.26 に固定し、更新は機能追加と分けて行う |
 
@@ -227,7 +230,7 @@ q は、動いているものがあれば一度確かめ（R32）、停止の指
 
 **ログをファイルに保存する**　先行要件　R04
 
-装飾を除いたUTF-8で書く。既定の保存先は `.devdeck/logs/`。ログには秘密情報が混ざりうるので、ディレクトリは0700、ファイルは0600で作る。README で `.devdeck/` を .gitignore に入れるよう案内する。
+装飾を除いたUTF-8で書く。既定の保存先は `.devdeck/logs/`。ログには秘密情報が混ざりうるので、ディレクトリは0700、ファイルは0600で作る。`.devdeck/` には、中身を Git の対象から外す `.gitignore` を置く（R50）。
 
 [受け入れテストの条件](requirements.md#r12)
 

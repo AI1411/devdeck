@@ -117,7 +117,9 @@ priv fn load(file: str) -> Config needs { std.sys.Fs } fails { ConfigError } {
         std.Malformed { .. } => fail ConfigError { msg: "UTF-8 で保存してください" },
     }
     let dir = std.path.parent(file) catch { std.NotFound { .. } => "." }
-    parse_config(text, if dir.is_empty() { "." } else { dir })?
+    let cfg = parse_config(text, if dir.is_empty() { "." } else { dir })?
+    load_env_files(mut cfg)?
+    cfg
 }
 
 /// 読めなければ、理由を標準エラーに出して `.None` を返す。
@@ -435,6 +437,9 @@ pub fn main() -> u8 {
             .Check { file } => {
                 let cfg = load_or_tell(file) ?? return 2
                 let report = check_config(cfg)
+                let places = path_findings(cfg)
+                for f in report.findings { places.push(f.clone()) }
+                report.findings = places
                 std.sys.Stdio.write_out(report.text(file)) catch { std.sys.IoError { .. } => return 1 }
                 if report.has_error() { 1 } else { 0 }
             }
